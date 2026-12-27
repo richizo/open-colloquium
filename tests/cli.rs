@@ -1,0 +1,82 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use uuid::Uuid;
+
+fn workspace() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("open-colloquium-cli-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Returns (success, stdout, stderr).
+fn cli(dir: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_open-colloquium"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn ok(dir: &Path, args: &[&str]) -> String {
+    let (success, stdout, stderr) = cli(dir, args);
+    assert!(success, "{args:?}: {stderr}");
+    stdout
+}
+
+fn aliases(packet: &str) -> Vec<String> {
+    packet
+        .lines()
+        .filter_map(|line| line.strip_prefix("## Draft "))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn full_manual_round() {
+    let dir = workspace();
+    let project = ok(&dir, &["init", "What?"]).trim().to_owned();
+    let p = project.as_str();
+    assert!(ok(&dir, &["prompt", p]).contains("Question: What?"));
+    let agents = ["claude", "codex", "antigravity"];
+    for (number, agent) in agents.iter().enumerate() {
+        fs::write(dir.join("in.md"), format!("Finding {number}")).unwrap();
+        ok(&dir, &["submit", p, agent, "in.md"]);
+    }
+    for agent in agents {
+        for (number, alias) in aliases(&ok(&dir, &["review-packet", p, agent]))
+            .iter()
+            .enumerate()
+        {
+            fs::write(dir.join("in.md"), format!("Review {number}")).unwrap();
+            ok(&dir, &["review", p, agent, alias, "in.md"]);
+        }
+    }
+    assert_eq!(ok(&dir, &["status", p]), "Drafts: 3/3 | Reviews: 6/6\n");
+    assert!(ok(&dir, &["synthesis-packet", p]).contains("Finding 2"));
+    ok(&dir, &["verify", p]);
+    ok(&dir, &["cancel", p]);
+    let (success, _, stderr) = cli(&dir, &["submit", p, "claude", "in.md"]);
+    assert!(!success && stderr.contains("cancelled"), "{stderr}");
+}
+
+#[test]
+fn bad_input_files() {
+    let dir = workspace();
+    let project = ok(&dir, &["init", "What?"]).trim().to_owned();
+    let p = project.as_str();
+    fs::write(dir.join("big.md"), "x".repeat(1_048_577)).unwrap();
+    fs::write(dir.join("binary.md"), [0xff, 0xfe, 0x00]).unwrap();
+    for (file, message) in [("big.md", "larger than"), ("binary.md", "UTF-8")] {
+        let (success, _, stderr) = cli(&dir, &["submit", p, "claude", file]);
+        assert!(!success && stderr.contains(message), "{stderr}");
+    }
+    assert_eq!(ok(&dir, &["status", p]), "Drafts: 0/3 | Reviews: 0/6\n");
+}
