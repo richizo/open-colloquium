@@ -101,10 +101,8 @@ Real runs do not support an upstream proxy of the owner's yet and say so.
 
 A child never gets write access to a directory that holds the owner's CLI
 settings or hooks. Each CLI has a private home under
-`~/.config/open-colloquium/`, with its own one-time login. If a CLI cannot start or refresh its login without that, it gets a private
-config directory of its own, outside the owner's, with a one-time login done by
-the owner. Credentials are never copied. A CLI that needs the system keyring is
-disabled.
+`~/.config/open-colloquium/`, with its own one-time login done by the owner.
+Credentials are never copied. A CLI that needs the system keyring is disabled.
 
 Before a real run, each CLI's login type must be confirmed as a subscription. An
 API key login, or a type that cannot be determined, disables that CLI. Overage
@@ -126,31 +124,6 @@ CLIs run with their shell tools off. The proxy enforces the network side of the
 review rule.
 
 Login token refresh has not been observed yet.
-
-## Login state
-
-A child never gets write access to a directory that holds the owner's CLI
-settings or hooks. Each CLI has a private home under
-`~/.config/open-colloquium/`, with its own one-time login. If a CLI cannot start or refresh its login without that, it gets a private
-config directory of its own, outside the owner's, with a one-time login done by
-the owner. Credentials are never copied. A CLI that needs the system keyring is
-disabled.
-
-Before a real run, each CLI's login type must be confirmed as a subscription. An
-API key login, or a type that cannot be determined, disables that CLI. Overage
-billing configured on the owner's account is outside what the program can see.
-
-## Tool restrictions
-
-| CLI | Intent | Starting flags |
-|-----|--------|----------------|
-| Claude Code | web only | `-p --safe-mode --tools WebSearch,WebFetch --disallowedTools 'mcp__*' --strict-mcp-config --permission-mode dontAsk --no-session-persistence` |
-| Codex | web search only | `exec - --sandbox read-only --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check --disable shell_tool --disable unified_exec` |
-| Antigravity | no writes, no commands | `-p --mode plan --sandbox` |
-
-These are starting points taken from help texts and documentation. None has been
-run. Drafts may search and fetch; reviews may only search. The proxy enforces the
-network side of this.
 
 ## Verification spike
 
