@@ -1,6 +1,6 @@
 # Real provider adapters
 
-Status: proposed, awaiting approval.
+Status: approved.
 
 ## Intent
 
