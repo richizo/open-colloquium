@@ -1,8 +1,5 @@
 <h1>
-  <picture>
-    <source srcset="site/brand/logo/logo-horizontal-dark.svg" media="(prefers-color-scheme: dark)">
-    <img src="site/brand/logo/logo-horizontal-light.svg" alt="Open Colloquium" width="440">
-  </picture>
+  <img src="site/brand/logo/logo-readme.svg" alt="Open Colloquium" width="440">
 </h1>
 
 A local-first research coordinator for independent AI investigations, blind peer
