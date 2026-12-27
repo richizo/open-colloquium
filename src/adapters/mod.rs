@@ -2,6 +2,7 @@
 
 mod fake;
 pub mod process;
+pub mod proxy;
 pub mod sandbox;
 #[cfg(target_os = "linux")]
 mod seccomp;
