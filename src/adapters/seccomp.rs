@@ -70,7 +70,6 @@ mod arch {
         libc::SYS_sched_setattr,
         // The runner kills the process group, so nothing may leave it.
         libc::SYS_setsid,
-        libc::SYS_setpgid,
     ];
 
     const SHARED_OBJECTS: &[c_long] = &[
@@ -326,6 +325,12 @@ mod arch {
                     .program
                     .extend([jump(EQUAL, call as u32, 0, 1), give(DENY)]);
             }
+            // An errno of zero skips the call and reports success. Refusing setpgid breaks
+            // programs that start helpers in their own group; ignoring it keeps them in ours.
+            filter.program.extend([
+                jump(EQUAL, libc::SYS_setpgid as u32, 0, 1),
+                give(SECCOMP_RET_ERRNO),
+            ]);
             for &(call, checks) in CHECKED {
                 let start = filter.program.len();
                 filter.program.push(jump(EQUAL, call as u32, 0, 0));

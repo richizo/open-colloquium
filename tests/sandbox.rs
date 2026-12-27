@@ -689,6 +689,15 @@ fn attempt(call: &str, target: &str) -> io::Result<()> {
 
         "setsid" => in_fork(|| check(unsafe { libc::setsid() })),
         "setpgid" => in_fork(|| check(unsafe { libc::setpgid(0, 0) })),
+        // Succeeds only if the call moved the process into its own group.
+        "own_group" => in_fork(|| unsafe {
+            check(libc::setpgid(0, 0))?;
+            if libc::getpgrp() == libc::getpid() {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EXDEV))
+            }
+        }),
         "unshare" => in_fork(|| check(unsafe { libc::unshare(libc::CLONE_NEWUSER) })),
         "clone_namespace" => unsafe {
             let flags = libc::c_long::from(libc::CLONE_NEWUSER | libc::SIGCHLD);
@@ -993,7 +1002,19 @@ fn crash_dumps_are_off() {
 #[test]
 fn child_cannot_leave_its_session_or_group() {
     require_sandbox!();
-    assert_blocked(libc::EPERM, "", &["setsid", "setpgid"]);
+    assert_blocked(libc::EPERM, "", &["setsid"]);
+}
+
+/// Runtimes put helpers in their own group and give up if that fails, so the call reports
+/// success without doing anything.
+#[test]
+fn setpgid_succeeds_without_leaving_the_group() {
+    require_sandbox!();
+    assert_eq!(attempt_unconfined("", &["own_group"]), [0]);
+    assert_eq!(
+        attempt_confined("", &["setpgid", "own_group"]),
+        [0, libc::EXDEV]
+    );
 }
 
 #[test]
