@@ -1,6 +1,6 @@
 //! Use cases. The only module that sees both the event log and artifact bodies.
 
-use crate::adapters::{CancelToken, Provider, ProviderError, Request};
+use crate::adapters::{process::interrupted, CancelToken, Provider, ProviderError, Request};
 use crate::artifacts::{ArtifactStore, MAX_ARTIFACT_BYTES};
 use crate::protocol::{
     decide, replay, Command, Event, FailureReason, JobKey, Phase, State, AGENTS, MAX_ATTEMPTS,
@@ -17,6 +17,14 @@ const DIRECTOR: &str = "director";
 /// Actor recorded for actions taken by `run`.
 const COORDINATOR: &str = "coordinator";
 const CANCEL_POLL: Duration = Duration::from_millis(50);
+const MAX_REASON_CHARS: usize = 200;
+
+pub struct RunOptions {
+    /// Limit for each job.
+    pub timeout: Duration,
+    /// Attempts per job in this run. `MAX_ATTEMPTS` also limits them over all runs.
+    pub attempts_per_run: u32,
+}
 
 #[derive(Debug, Default)]
 pub struct RunReport {
@@ -24,6 +32,9 @@ pub struct RunReport {
     pub failed: usize,
     /// All drafts and reviews are recorded.
     pub complete: bool,
+    /// Arguments of the commands with which the owner can add the missing work of the current
+    /// phase. Empty if the project is complete or cancelled.
+    pub missing: Vec<String>,
 }
 
 type Providers = BTreeMap<String, Box<dyn Provider>>;
@@ -82,6 +93,66 @@ fn check_mentions(state: &State, target: &str, body: &str) -> Result<()> {
         "Review mentions another draft's alias"
     );
     Ok(())
+}
+
+/// The jobs of a phase whose result is not recorded. There are no review jobs before all drafts
+/// are. Reviews are ordered by alias, because the authors' order would show who wrote what.
+fn open_jobs(state: &State, phase: Phase) -> Vec<JobKey> {
+    let mut targets = vec![(None, None)];
+    if phase == Phase::Review {
+        targets = match state.drafts_complete() {
+            true => state
+                .drafts
+                .iter()
+                .map(|(author, draft)| (Some(draft.alias.clone()), Some(author.as_str())))
+                .collect(),
+            false => Vec::new(),
+        };
+        targets.sort();
+    }
+    let mut jobs = Vec::new();
+    for agent in AGENTS {
+        for (target, author) in &targets {
+            let job = JobKey {
+                phase,
+                agent: agent.to_owned(),
+                target: target.clone(),
+            };
+            if *author != Some(agent) && !state.filled(&job) {
+                jobs.push(job);
+            }
+        }
+    }
+    jobs
+}
+
+fn missing_work(project: &str, state: &State) -> Vec<String> {
+    let mut commands = Vec::new();
+    if state.cancelled {
+        return commands;
+    }
+    let drafts = open_jobs(state, Phase::Draft);
+    if !drafts.is_empty() {
+        commands.push(format!("prompt {project}"));
+    }
+    for JobKey { agent, .. } in drafts {
+        commands.push(format!("submit {project} {agent} DRAFT_FILE"));
+    }
+    for JobKey { agent, target, .. } in open_jobs(state, Phase::Review) {
+        let packet = format!("review-packet {project} {agent}");
+        if !commands.contains(&packet) {
+            commands.push(packet);
+        }
+        let alias = target.unwrap_or_default();
+        commands.push(format!("review {project} {agent} {alias} REVIEW_FILE"));
+    }
+    commands
+}
+
+/// A failure as it enters the log.
+fn failure(message: &str) -> FailureReason {
+    let clean = sanitize(message);
+    FailureReason::Error(clean.chars().take(MAX_REASON_CHARS).collect())
 }
 
 pub struct Coordinator {
@@ -234,20 +305,59 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Fills the open slots of a fake project by calling the providers, one job at a time.
+    pub fn is_fake(&self, project: &str) -> Result<bool> {
+        Ok(self.state(project)?.fake)
+    }
+
+    /// Number of drafts and reviews that are not recorded. Fails if the project is cancelled.
+    pub fn pending_calls(&self, project: &str) -> Result<usize> {
+        let state = self.state(project)?;
+        ensure!(!state.cancelled, "Project is cancelled");
+        let slots = AGENTS.len() * AGENTS.len();
+        Ok(slots - state.drafts.len() - state.reviews.len())
+    }
+
+    /// The most calls that `run` can make with one attempt per job, as things stand now.
+    pub fn planned_calls(&self, project: &str, providers: &Providers) -> Result<usize> {
+        let state = self.state(project)?;
+        let callable = |job: &JobKey| {
+            let attempts = state.jobs.get(job).map_or(0, |j| j.attempts);
+            providers.contains_key(&job.agent) && attempts < MAX_ATTEMPTS
+        };
+        let drafts = open_jobs(&state, Phase::Draft);
+        let mut calls = drafts.iter().filter(|job| callable(job)).count();
+        if state.drafts_complete() {
+            let reviews = open_jobs(&state, Phase::Review);
+            calls += reviews.iter().filter(|job| callable(job)).count();
+        } else if calls == drafts.len() {
+            let reviewers = AGENTS
+                .iter()
+                .filter(|agent| providers.contains_key(**agent));
+            calls += reviewers.count() * (AGENTS.len() - 1);
+        }
+        Ok(calls)
+    }
+
+    /// What `run` would report as missing now.
+    pub fn missing(&self, project: &str) -> Result<Vec<String>> {
+        Ok(missing_work(project, &self.state(project)?))
+    }
+
+    /// Fills the open slots by calling the providers, one job at a time. Agents without a
+    /// provider are skipped, and their work is reported as missing.
     pub fn run(
         &self,
         project: &str,
         providers: &Providers,
-        timeout: Duration,
+        options: RunOptions,
     ) -> Result<RunReport> {
-        let state = self.state(project)?;
-        ensure!(
-            state.fake,
-            "run only works on projects created with init --fake"
-        );
-        for agent in AGENTS {
-            ensure!(providers.contains_key(agent), "No provider for {agent}");
+        let fake = self.state(project)?.fake;
+        for (agent, provider) in providers {
+            ensure!(
+                provider.is_fake() == fake,
+                "The provider for {agent} does not fit: fake projects take only fake providers, \
+                 and real projects only real ones"
+            );
         }
         let mut lock_path = self.db.clone().into_os_string();
         lock_path.push(".lock");
@@ -261,65 +371,49 @@ impl Coordinator {
         ensure!(!self.state(project)?.cancelled, "Project is cancelled");
 
         let mut report = RunReport::default();
-        for agent in AGENTS {
-            let job = JobKey {
-                phase: Phase::Draft,
-                agent: agent.to_owned(),
-                target: None,
-            };
-            self.fill(project, job, providers, timeout, &mut report)?;
-        }
-        let state = self.state(project)?;
-        if state.drafts_complete() {
-            for reviewer in AGENTS {
-                for (author, draft) in &state.drafts {
-                    if author != reviewer {
-                        let job = JobKey {
-                            phase: Phase::Review,
-                            agent: reviewer.to_owned(),
-                            target: Some(draft.alias.clone()),
-                        };
-                        self.fill(project, job, providers, timeout, &mut report)?;
-                    }
+        for phase in [Phase::Draft, Phase::Review] {
+            for job in open_jobs(&self.state(project)?, phase) {
+                if let Some(provider) = providers.get(&job.agent) {
+                    self.fill(project, job, provider.as_ref(), &options, &mut report)?;
                 }
             }
         }
-        report.complete = self.state(project)?.reviews_complete();
+        let state = self.state(project)?;
+        report.complete = state.reviews_complete();
+        report.missing = missing_work(project, &state);
         Ok(report)
     }
 
-    /// Runs one job until its slot is filled, its attempts are used up or the project stops.
+    /// Runs one job until its slot is filled, its attempts are used up or the run stops.
     fn fill(
         &self,
         project: &str,
         job: JobKey,
-        providers: &Providers,
-        timeout: Duration,
+        provider: &dyn Provider,
+        options: &RunOptions,
         report: &mut RunReport,
     ) -> Result<()> {
-        let provider = providers
-            .get(&job.agent)
-            .context("No provider for this job")?
-            .as_ref();
-        loop {
+        for _ in 0..options.attempts_per_run {
             let state = self.state(project)?;
             let attempts = state.jobs.get(&job).map_or(0, |j| j.attempts);
-            if state.cancelled || state.filled(&job) || attempts >= MAX_ATTEMPTS {
+            let stopped = state.cancelled || interrupted();
+            if stopped || state.filled(&job) || attempts >= MAX_ATTEMPTS {
                 return Ok(());
             }
             let request = Request {
                 prompt: self.prompt(project, &state, &job)?,
                 phase: job.phase,
             };
-            let start = Command::StartJob(job.clone(), None);
+            let start = Command::StartJob(job.clone(), Some(provider.info()));
             if let Err(error) = self.apply(project, COORDINATOR, start) {
-                // The director may have filled the slot by hand since the check above.
-                if self.state(project)?.filled(&job) {
-                    continue;
+                // The director may have cancelled or filled the slot by hand since the check above.
+                let state = self.state(project)?;
+                if state.cancelled || state.filled(&job) {
+                    return Ok(());
                 }
                 return Err(error);
             }
-            let outcome = self.call(project, provider, &request, timeout)?;
+            let outcome = self.call(project, provider, &request, options.timeout)?;
             let limit = provider
                 .capabilities()
                 .max_output_bytes
@@ -329,10 +423,11 @@ impl Coordinator {
                 Ok(output) => self
                     .complete(project, &job, &output)
                     .err()
-                    .map(|error| FailureReason::Error(format!("{error:#}"))),
+                    .map(|error| failure(&format!("{error:#}"))),
                 Err(ProviderError::Timeout) => Some(FailureReason::Timeout),
-                Err(ProviderError::Failed(message)) => Some(FailureReason::Error(message)),
-                Err(ProviderError::Cancelled) => Some(FailureReason::Error("cancelled".into())),
+                Err(ProviderError::Failed(message)) => Some(failure(&message)),
+                Err(ProviderError::Cancelled) if interrupted() => Some(FailureReason::Interrupted),
+                Err(ProviderError::Cancelled) => Some(failure("cancelled")),
             };
             match failure {
                 None => report.succeeded += 1,
@@ -343,6 +438,7 @@ impl Coordinator {
                 }
             }
         }
+        Ok(())
     }
 
     /// Builds the prompt from the current phase's inputs only.
@@ -366,7 +462,7 @@ impl Coordinator {
         ))
     }
 
-    /// Calls the provider while watching the log so that `cancel` can interrupt it.
+    /// Calls the provider while watching the log and signals, so that `cancel` and Ctrl-C can stop it.
     fn call(
         &self,
         project: &str,
@@ -379,7 +475,7 @@ impl Coordinator {
             let worker = scope.spawn(|| provider.run(request, timeout, &token));
             while !worker.is_finished() {
                 match self.state(project) {
-                    Ok(state) if !state.cancelled => {}
+                    Ok(state) if !state.cancelled && !interrupted() => {}
                     Ok(_) => token.cancel(),
                     Err(error) => {
                         token.cancel();
@@ -657,8 +753,15 @@ mod tests {
     }
 
     fn run(c: &Coordinator, project: &str, providers: &Providers) -> RunReport {
-        c.run(project, providers, Duration::from_millis(200))
+        c.run(project, providers, options(200, MAX_ATTEMPTS))
             .unwrap()
+    }
+
+    fn options(milliseconds: u64, attempts_per_run: u32) -> RunOptions {
+        RunOptions {
+            timeout: Duration::from_millis(milliseconds),
+            attempts_per_run,
+        }
     }
 
     fn failures(c: &Coordinator, project: &str) -> Vec<FailureReason> {
@@ -686,14 +789,237 @@ mod tests {
         assert_eq!(c.store.load(&p).unwrap().len(), events);
     }
 
+    /// Stands in for a real provider. The hook runs when its version is asked for, which is
+    /// between selecting and starting a job.
+    struct Scripted {
+        answer: fn() -> Result<String, ProviderError>,
+        hook: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Provider for Scripted {
+        fn info(&self) -> ProviderInfo {
+            (self.hook)();
+            ProviderInfo {
+                name: "scripted".into(),
+                version: "1.2.3".into(),
+            }
+        }
+
+        fn is_fake(&self) -> bool {
+            false
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                max_output_bytes: 1024,
+            }
+        }
+
+        fn run(&self, _: &Request, _: Duration, _: &CancelToken) -> Result<String, ProviderError> {
+            (self.answer)()
+        }
+    }
+
+    fn unique() -> Result<String, ProviderError> {
+        Ok(format!("answer {}", Uuid::new_v4()))
+    }
+
+    fn broken() -> Result<String, ProviderError> {
+        Err(ProviderError::Failed("exit code 1".into()))
+    }
+
+    fn scripted(agents: &[&str], answer: fn() -> Result<String, ProviderError>) -> Providers {
+        agents
+            .iter()
+            .map(|agent| {
+                let hook = Box::new(|| {});
+                let provider: Box<dyn Provider> = Box::new(Scripted { answer, hook });
+                (agent.to_string(), provider)
+            })
+            .collect()
+    }
+
+    fn run_real(c: &Coordinator, project: &str, providers: &Providers) -> RunReport {
+        c.run(project, providers, options(1000, 1)).unwrap()
+    }
+
+    fn started(c: &Coordinator, project: &str) -> Vec<JobKey> {
+        let log = c.store.load(project).unwrap();
+        log.into_iter()
+            .filter_map(|event| match event {
+                Event::JobStarted { job, .. } => Some(job),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn run_refuses_real_project() {
+    fn real_project_rejects_fake_provider() {
+        let (c, _) = coordinator();
+        for fake in [false, true] {
+            let p = c.init("Q", fake).unwrap();
+            // One provider of the wrong kind is enough.
+            let mut providers = scripted(&AGENTS, unique);
+            let mut other = fakes(|| FakeBehavior::Succeed);
+            if fake {
+                std::mem::swap(&mut providers, &mut other);
+            }
+            providers.insert("codex".into(), other.remove("codex").unwrap());
+            let error = c.run(&p, &providers, options(1000, 1)).unwrap_err();
+            assert!(error.to_string().contains("codex"), "{error}");
+            assert_eq!(c.store.load(&p).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn real_run_completes_and_records_the_provider() {
         let (c, _) = coordinator();
         let p = c.init("Q", false).unwrap();
-        let providers = fakes(|| FakeBehavior::Succeed);
-        let error = c.run(&p, &providers, Duration::from_secs(1)).err().unwrap();
-        assert!(error.to_string().contains("--fake"));
-        assert_eq!(c.store.load(&p).unwrap().len(), 1);
+        let report = run_real(&c, &p, &scripted(&AGENTS, unique));
+        assert_eq!((report.succeeded, report.failed), (9, 0));
+        assert!(report.complete && report.missing.is_empty());
+        let log = c.store.load(&p).unwrap();
+        let recorded = log.iter().filter(|event| {
+            matches!(event, Event::JobStarted { provider: Some(info), .. }
+                if info.name == "scripted" && info.version == "1.2.3")
+        });
+        assert_eq!(recorded.count(), 9);
+    }
+
+    #[test]
+    fn real_job_gets_one_attempt_per_run() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let providers = scripted(&AGENTS, broken);
+        for runs in 1..=4 {
+            assert_eq!(c.planned_calls(&p, &providers).unwrap() > 0, runs <= 3);
+            run_real(&c, &p, &providers);
+            let jobs = started(&c, &p);
+            for agent in AGENTS {
+                let count = jobs.iter().filter(|job| job.agent == agent).count();
+                assert_eq!(count, runs.min(3), "{agent}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_provider_stops_at_barrier() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let providers = scripted(&["claude", "codex"], unique);
+        assert_eq!(c.planned_calls(&p, &providers).unwrap(), 2);
+        let report = run_real(&c, &p, &providers);
+        assert_eq!((report.succeeded, report.complete), (2, false));
+        assert_eq!(
+            report.missing,
+            [
+                format!("prompt {p}"),
+                format!("submit {p} antigravity DRAFT_FILE")
+            ]
+        );
+        assert!(started(&c, &p).iter().all(|job| job.phase == Phase::Draft));
+
+        c.submit(&p, "antigravity", "by hand").unwrap();
+        assert_eq!(c.planned_calls(&p, &providers).unwrap(), 4);
+        let report = run_real(&c, &p, &providers);
+        assert_eq!((report.succeeded, report.complete), (4, false));
+        let mut others: Vec<_> = aliases(&c, &p)
+            .into_iter()
+            .filter(|(author, _)| author != "antigravity")
+            .map(|(_, alias)| alias)
+            .collect();
+        // Any other order could follow the authors' names.
+        others.sort();
+        assert_eq!(
+            report.missing,
+            [
+                format!("review-packet {p} antigravity"),
+                format!("review {p} antigravity {} REVIEW_FILE", others[0]),
+                format!("review {p} antigravity {} REVIEW_FILE", others[1]),
+            ]
+        );
+        for (number, alias) in others.iter().enumerate() {
+            c.review(&p, "antigravity", alias, &format!("by hand {number}"))
+                .unwrap();
+        }
+        let report = run_real(&c, &p, &providers);
+        assert!(report.complete && report.missing.is_empty());
+    }
+
+    #[test]
+    fn missing_reviews_are_ordered_by_alias_not_author() {
+        // Aliases are random, so several projects are needed to expose author ordering.
+        for _ in 0..12 {
+            let (c, _) = coordinator();
+            let missing = c.missing(&drafted(&c)).unwrap();
+            let reviews: Vec<_> = missing
+                .iter()
+                .filter(|command| command.starts_with("review ") && command.contains("codex"))
+                .collect();
+            assert_eq!(reviews.len(), 2);
+            assert!(reviews.is_sorted());
+        }
+    }
+
+    #[test]
+    fn one_failing_agent_does_not_stop_the_others() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let mut providers = scripted(&AGENTS, unique);
+        providers.extend(scripted(&["claude"], broken));
+        let report = run_real(&c, &p, &providers);
+        assert_eq!((report.succeeded, report.failed), (2, 1));
+        assert_eq!(report.missing[1], format!("submit {p} claude DRAFT_FILE"));
+
+        c.submit(&p, "claude", "by hand").unwrap();
+        let report = run_real(&c, &p, &providers);
+        assert_eq!((report.succeeded, report.failed), (4, 2));
+    }
+
+    #[test]
+    fn pending_calls_counts_open_slots() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        assert_eq!(c.pending_calls(&p).unwrap(), 9);
+        c.submit(&p, "claude", "by hand").unwrap();
+        assert_eq!(c.pending_calls(&p).unwrap(), 8);
+        assert_eq!(c.planned_calls(&p, &scripted(&AGENTS, unique)).unwrap(), 8);
+        assert_eq!(c.planned_calls(&p, &Providers::new()).unwrap(), 0);
+        c.cancel(&p).unwrap();
+        assert!(c.pending_calls(&p).is_err());
+    }
+
+    #[test]
+    fn cancel_before_a_job_starts_gives_a_report() {
+        let (c, db) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let mut providers = scripted(&AGENTS, unique);
+        let project = p.clone();
+        let hook = Box::new(move || Coordinator::open(&db).unwrap().cancel(&project).unwrap());
+        let answer = unique;
+        providers.insert("codex".into(), Box::new(Scripted { answer, hook }));
+        let report = run_real(&c, &p, &providers);
+        assert_eq!((report.succeeded, report.failed), (1, 0));
+        assert!(!report.complete && report.missing.is_empty());
+        assert_eq!(started(&c, &p).len(), 1);
+    }
+
+    #[test]
+    fn failure_text_is_bounded_and_clean() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let hostile = || {
+            Err(ProviderError::Failed(format!(
+                "{DIRTY}{}",
+                "é".repeat(5000)
+            )))
+        };
+        run_real(&c, &p, &scripted(&["claude"], hostile));
+        let [FailureReason::Error(text)] = &failures(&c, &p)[..] else {
+            panic!("one failure expected");
+        };
+        assert!(text.starts_with(CLEAN), "{text:?}");
+        assert_eq!(text.chars().count(), MAX_REASON_CHARS);
     }
 
     #[test]
@@ -805,7 +1131,7 @@ mod tests {
             other.cancel(&project).unwrap();
         });
         let providers = fakes(|| FakeBehavior::Hang);
-        c.run(&p, &providers, Duration::from_secs(30)).unwrap();
+        c.run(&p, &providers, options(30_000, 1)).unwrap();
         canceller.join().unwrap();
         let log = c.store.load(&p).unwrap();
         assert!(matches!(log.last(), Some(Event::JobCancelled { .. })));
@@ -862,7 +1188,7 @@ mod tests {
         let file = std::fs::File::create(lock).unwrap();
         file.try_lock().unwrap();
         let providers = fakes(|| FakeBehavior::Succeed);
-        let error = c.run(&p, &providers, Duration::from_secs(1)).err().unwrap();
+        let error = c.run(&p, &providers, options(1000, 1)).err().unwrap();
         assert!(error.to_string().contains("another run is active"));
     }
 

@@ -1,14 +1,14 @@
-use anyhow::{ensure, Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{bail, ensure, Context, Result};
+use clap::{Args, Parser, Subcommand};
 use open_colloquium::{
     adapters::{
-        cli::{diagnose, private_home, Diagnosis, SPECS},
-        process::install_interrupt_handler,
+        cli::{diagnose, private_home, provider, shell_quote, CliSpec, Diagnosis, SPECS},
+        process::{install_interrupt_handler, interrupted},
         sandbox, FakeBehavior, FakeProvider, Provider,
     },
     artifacts::MAX_ARTIFACT_BYTES,
-    coordinator::{sanitize, Coordinator},
-    protocol::AGENTS,
+    coordinator::{sanitize, Coordinator, RunOptions, RunReport},
+    protocol::{AGENTS, MAX_ATTEMPTS},
 };
 use std::{
     collections::BTreeMap,
@@ -19,12 +19,16 @@ use std::{
     time::Duration,
 };
 
-const JOB_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_DB: &str = ".council/state.sqlite";
+const FAKE_TIMEOUT: u64 = 30;
+const REAL_TIMEOUT: u64 = 600;
+
+type Providers = BTreeMap<String, Box<dyn Provider>>;
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    #[arg(long, default_value = ".council/state.sqlite")]
+    #[arg(long, default_value = DEFAULT_DB)]
     db: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -62,9 +66,12 @@ enum Command {
     Status {
         project: String,
     },
-    /// Advance a fake project with fake providers. No model is called.
+    /// Fill in the open drafts and reviews with the agent CLIs, or generated text if the project
+    /// is fake.
     Run {
         project: String,
+        #[command(flatten)]
+        flags: RunFlags,
     },
     /// Report which agent CLIs can be used. No model is called.
     Doctor,
@@ -76,6 +83,19 @@ enum Command {
     Verify {
         project: String,
     },
+}
+
+#[derive(Args)]
+struct RunFlags {
+    /// Allow this run to call models. Real projects need it.
+    #[arg(long)]
+    confirm_model_calls: bool,
+    /// Limit for each job in seconds [default: 600, or 30 in a fake project]
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
+    /// Use CLI versions that this program was not verified with.
+    #[arg(long)]
+    allow_unverified_version: bool,
 }
 
 fn read_input(path: &Path) -> Result<String> {
@@ -92,7 +112,7 @@ fn read_input(path: &Path) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
-fn fake_providers() -> BTreeMap<String, Box<dyn Provider>> {
+fn fake_providers() -> Providers {
     AGENTS
         .iter()
         .zip(1..)
@@ -104,15 +124,130 @@ fn fake_providers() -> BTreeMap<String, Box<dyn Provider>> {
         .collect()
 }
 
+fn diagnose_all() -> Result<Vec<Diagnosis>> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let diagnose = |spec: &CliSpec| {
+        let home = private_home(spec.agent).context("HOME is not an absolute path")?;
+        Ok(diagnose(spec, &path, &home))
+    };
+    SPECS.iter().map(diagnose).collect()
+}
+
+/// The CLIs that are usable right now. Says why the others are not.
+fn real_providers(allow_unverified: bool) -> Result<Providers> {
+    let mut providers = Providers::new();
+    for (spec, diagnosis) in SPECS.iter().zip(diagnose_all()?) {
+        match provider(spec, &diagnosis, allow_unverified) {
+            Ok(provider) => {
+                providers.insert(spec.agent.to_owned(), provider);
+            }
+            Err(problem) => println!("Not used: {}", one_line(&problem)),
+        }
+    }
+    Ok(providers)
+}
+
+fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()> {
+    install_interrupt_handler();
+    // Refuses an unknown or cancelled project before any CLI is started.
+    c.pending_calls(project)?;
+    let fake = c.is_fake(project)?;
+    let providers = match fake {
+        true => fake_providers(),
+        false => real_providers(flags.allow_unverified_version)?,
+    };
+    ensure!(!interrupted(), "Stopped before any model call");
+    let mut confirmed = true;
+    if !fake {
+        let calls = c.planned_calls(project, &providers)?;
+        let open = c.pending_calls(project)?;
+        println!("As things stand, this run makes up to {calls} model calls. Open drafts and reviews: {open}");
+        confirmed = flags.confirm_model_calls;
+        ensure!(
+            confirmed || calls == 0,
+            "This run would make up to {calls} model calls; add --confirm-model-calls to allow them"
+        );
+    }
+    let report = if confirmed {
+        let (timeout, attempts_per_run) = match fake {
+            true => (FAKE_TIMEOUT, MAX_ATTEMPTS),
+            false => (REAL_TIMEOUT, 1),
+        };
+        let options = RunOptions {
+            timeout: Duration::from_secs(flags.timeout.unwrap_or(timeout)),
+            attempts_per_run,
+        };
+        c.run(project, &providers, options)?
+    } else {
+        RunReport {
+            complete: c.pending_calls(project)? == 0,
+            missing: c.missing(project)?,
+            ..RunReport::default()
+        }
+    };
+    println!(
+        "Jobs: {} succeeded, {} failed",
+        report.succeeded, report.failed
+    );
+    if report.complete {
+        return Ok(());
+    }
+    ensure!(
+        !report.missing.is_empty(),
+        "Run did not complete: the project was cancelled"
+    );
+    if interrupted() {
+        println!("Stopped by a signal.");
+    }
+    print_missing(db, project, fake, flags, &report.missing);
+    bail!("Run did not complete: some work is missing")
+}
+
+fn print_missing(db: &Path, project: &str, fake: bool, flags: &RunFlags, missing: &[String]) {
+    let program = env::args_os().next().unwrap_or("open-colloquium".into());
+    let mut prefix = argument(&program.to_string_lossy());
+    if db != Path::new(DEFAULT_DB) {
+        prefix += &format!(" --db {}", argument(&db.display().to_string()));
+    }
+    println!(
+        "\nMissing work. `prompt` and `review-packet` print what to give to the agent. Save its \
+         answer in a file and add it with `submit` or `review`:"
+    );
+    for command in missing {
+        println!("  {prefix} {command}");
+    }
+    let mut again = format!("run {project}");
+    if !fake {
+        again += " --confirm-model-calls";
+    }
+    if flags.allow_unverified_version {
+        again += " --allow-unverified-version";
+    }
+    if let Some(timeout) = flags.timeout {
+        again += &format!(" --timeout {timeout}");
+    }
+    println!(
+        "\nThen continue with the command below. It also retries failed jobs, up to \
+         {MAX_ATTEMPTS} attempts each over all runs:\n  {prefix} {again}"
+    );
+}
+
+/// One shell word, quoted only if needed.
+fn argument(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
+    match !text.is_empty() && text.chars().all(plain) {
+        true => text.to_owned(),
+        false => shell_quote(&one_line(text)),
+    }
+}
+
 fn doctor() -> Result<()> {
     match sandbox::supported() {
         Ok(()) => println!("Sandbox: available"),
         Err(error) => println!("Sandbox: unavailable: {error:#}"),
     }
-    let path = env::var_os("PATH").unwrap_or_default();
-    for spec in &SPECS {
-        let home = private_home(spec.agent).context("HOME is not an absolute path")?;
-        print_diagnosis(&diagnose(spec, &path, &home));
+    for diagnosis in diagnose_all()? {
+        print_diagnosis(&diagnosis);
     }
     Ok(())
 }
@@ -182,19 +317,7 @@ fn main() -> Result<()> {
             let (drafts, reviews) = c.counts(&project)?;
             println!("Drafts: {drafts}/3 | Reviews: {reviews}/6");
         }
-        Command::Run { project } => {
-            install_interrupt_handler();
-            let report = c.run(&project, &fake_providers(), JOB_TIMEOUT)?;
-            println!(
-                "Jobs: {} succeeded, {} failed",
-                report.succeeded, report.failed
-            );
-            ensure!(
-                report.complete,
-                "Run did not complete: the project was cancelled or a job used all its attempts; \
-                 submit the missing work by hand"
-            );
-        }
+        Command::Run { project, flags } => run(&c, &cli.db, &project, &flags)?,
         Command::Doctor => doctor()?,
         Command::Cancel { project } => c.cancel(&project)?,
         Command::Verify { project } => {

@@ -274,8 +274,7 @@ impl CliSpec {
     }
 
     fn login_help(&self, home: &Path) -> String {
-        let quote =
-            |path: &Path| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
+        let quote = |path: &Path| shell_quote(&path.display().to_string());
         let parent = home.parent().unwrap_or(home);
         let variable = self.home_variable.unwrap_or("HOME");
         format!(
@@ -285,6 +284,10 @@ impl CliSpec {
             home = quote(home),
         )
     }
+}
+
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// Without the marker, a binary in `~/bin` or `/usr/bin` would open the home directory or all
@@ -303,7 +306,9 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> io::Result<Self> {
-        let path = env::temp_dir().join(format!("open-colloquium-job-{}", Uuid::new_v4()));
+        // Removal refuses a parent that is a link, which `TMPDIR` may be.
+        let parent = env::temp_dir().canonicalize()?;
+        let path = parent.join(format!("open-colloquium-job-{}", Uuid::new_v4()));
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]

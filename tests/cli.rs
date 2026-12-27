@@ -1,10 +1,21 @@
 #[cfg(target_os = "linux")]
 mod support;
 
+#[cfg(target_os = "linux")]
+use open_colloquium::{
+    protocol::{Event, FailureReason},
+    store::EventStore,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+};
+#[cfg(target_os = "linux")]
+use std::{
+    process::Stdio,
+    thread,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -87,23 +98,27 @@ fn bad_input_files() {
 #[test]
 fn fake_run() {
     let dir = workspace();
-    let real = ok(&dir, &["init", "What?"]).trim().to_owned();
-    let (success, _, stderr) = cli(&dir, &["run", &real]);
-    assert!(!success && stderr.contains("--fake"), "{stderr}");
     let fake = ok(&dir, &["init", "--fake", "What?"]).trim().to_owned();
     assert_eq!(ok(&dir, &["run", &fake]), "Jobs: 9 succeeded, 0 failed\n");
     ok(&dir, &["verify", &fake]);
 }
 
+/// Finds only the stubs and private homes of `lab`.
 #[cfg(target_os = "linux")]
-fn doctor(lab: &support::Lab, proxy: Option<&str>) -> String {
+fn lab_command(lab: &support::Lab, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_open-colloquium"));
     command
         .current_dir(&lab.root)
-        .arg("doctor")
+        .args(args)
         .env("PATH", lab.path())
         .env("HOME", &lab.root)
         .env("XDG_CONFIG_HOME", lab.root.join("config"));
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn doctor(lab: &support::Lab, proxy: Option<&str>) -> String {
+    let mut command = lab_command(lab, &["doctor"]);
     if let Some(name) = proxy {
         command.env(name, "http://proxy.invalid:3128");
     }
@@ -157,5 +172,195 @@ fn doctor_reports_an_upstream_proxy() {
         let output = doctor(&lab, Some(name));
         assert!(output.contains(&format!("{name} is set")), "{output}");
         assert!(!output.contains("ready") && !output.contains("proxy.invalid"));
+    }
+}
+
+/// A real project next to usable stubs of both working CLIs, or nothing without a sandbox.
+#[cfg(target_os = "linux")]
+fn real_project(extra: &[(&str, &str)]) -> Option<(support::Lab, String)> {
+    if let Err(error) = open_colloquium::adapters::sandbox::supported() {
+        eprintln!("skipped: {error:#}");
+        return None;
+    }
+    let lab = support::Lab::new();
+    lab.install("claude", &[&support::CLAUDE_OK, extra].concat());
+    lab.install("codex", &support::CODEX_OK);
+    let project = ok(&lab.root, &["init", "What?"]).trim().to_owned();
+    Some((lab, project))
+}
+
+#[cfg(target_os = "linux")]
+fn lab_run(lab: &support::Lab, args: &[&str]) -> (bool, String, String) {
+    let output = lab_command(lab, args).output().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn events(lab: &support::Lab, project: &str) -> Vec<Event> {
+    let store = EventStore::open(&lab.root.join(".council/state.sqlite")).unwrap();
+    store.load(project).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_run_needs_confirmation() {
+    let Some((lab, p)) = real_project(&[]) else {
+        return;
+    };
+    let (success, stdout, stderr) = lab_run(&lab, &["run", &p]);
+    assert!(!success);
+    assert!(stderr.contains("2 model calls"), "{stderr}");
+    assert!(stderr.contains("--confirm-model-calls"), "{stderr}");
+    assert!(stdout.contains("antigravity: disabled"), "{stdout}");
+    assert_eq!(events(&lab, &p).len(), 1);
+}
+
+/// The commands printed for the owner, without the program.
+#[cfg(target_os = "linux")]
+fn printed_commands(stdout: &str) -> Vec<Vec<String>> {
+    let program = format!("  {} ", env!("CARGO_BIN_EXE_open-colloquium"));
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(&program))
+        .map(|line| line.split(' ').map(str::to_owned).collect())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_run_is_finished_with_the_printed_commands() {
+    let Some((lab, p)) = real_project(&[]) else {
+        return;
+    };
+    let real_temp = lab.root.join("real-temp");
+    support::private_dir(&real_temp);
+    let temp = lab.root.join("temp");
+    std::os::unix::fs::symlink(&real_temp, &temp).unwrap();
+
+    let run: Vec<String> = ["run", &p, "--confirm-model-calls"]
+        .map(String::from)
+        .into();
+    let mut args = run.clone();
+    for (calls, names) in [
+        (2, vec!["prompt", "submit", "run"]),
+        (4, vec!["review-packet", "review", "review", "run"]),
+    ] {
+        let args_now: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut command = lab_command(&lab, &args_now);
+        let output = command.env("TMPDIR", &temp).output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success());
+        assert!(
+            stdout.contains(&format!("up to {calls} model calls")),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("{calls} succeeded, 0 failed")),
+            "{stdout}"
+        );
+        assert!(fs::read_dir(&real_temp).unwrap().next().is_none());
+
+        let commands = printed_commands(&stdout);
+        let printed: Vec<_> = commands.iter().map(|command| command[0].as_str()).collect();
+        assert_eq!(printed, names);
+        for (number, command) in commands.iter().enumerate() {
+            fs::write(lab.root.join("DRAFT_FILE"), "by hand").unwrap();
+            fs::write(lab.root.join("REVIEW_FILE"), format!("by hand {number}")).unwrap();
+            if command[0] != "run" {
+                let command: Vec<&str> = command.iter().map(String::as_str).collect();
+                ok(&lab.root, &command);
+            }
+        }
+        args = commands.last().unwrap().clone();
+        assert_eq!(args, run);
+    }
+    // Nothing is left to confirm.
+    let (success, _, stderr) = lab_run(&lab, &["run", &p]);
+    assert!(success, "{stderr}");
+    ok(&lab.root, &["verify", &p]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn clis_are_checked_on_every_run() {
+    let Some((lab, p)) = real_project(&[("answer_exit", "3")]) else {
+        return;
+    };
+    let run = ["run", p.as_str(), "--confirm-model-calls"];
+    let (_, stdout, _) = lab_run(&lab, &run);
+    assert!(stdout.contains("1 succeeded, 1 failed"), "{stdout}");
+
+    // The owner logged out and updated in the meantime.
+    lab.install("claude", &[("version", "9.9.9"), support::CLAUDE_OK[1]]);
+    let (_, stdout, stderr) = lab_run(&lab, &run);
+    assert!(stdout.contains("9.9.9 is not the verified"), "{stdout}");
+    assert!(stdout.contains("up to 0 model calls"), "{stdout}");
+    assert!(!stderr.contains("owner@example.com") && !stdout.contains("owner@example.com"));
+
+    let allowed = [&run[..], &["--allow-unverified-version", "--timeout", "60"]].concat();
+    let (_, stdout, _) = lab_run(&lab, &allowed);
+    assert!(stdout.contains("1 succeeded, 0 failed"), "{stdout}");
+    assert_eq!(printed_commands(&stdout).last().unwrap(), &allowed);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupt_stops_the_run() {
+    let Some((lab, p)) = real_project(&[("hang", "1")]) else {
+        return;
+    };
+    let mut command = lab_command(&lab, &["run", &p, "--confirm-model-calls"]);
+    let child = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = child.spawn().unwrap();
+    let started = Instant::now();
+    while !lab.home("claude").join("started").exists() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(10));
+    }
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Stopped"), "{stdout}");
+    let events = events(&lab, &p);
+    assert!(
+        matches!(
+            &events[1..],
+            [
+                Event::JobStarted { .. },
+                Event::JobFailed {
+                    reason: FailureReason::Interrupted,
+                    ..
+                }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_prints_no_control_characters() {
+    let mut lab = support::Lab::new();
+    let plain = lab.root.clone();
+    lab.root = plain.join("a\u{1b}[2J\nstatus fake\u{202e}");
+    support::private_dir(&lab.root);
+    support::private_dir(&lab.path());
+    lab.install("claude", &support::CLAUDE_OK);
+    let db = lab.root.join("state.sqlite");
+    let db = db.to_str().unwrap();
+    let p = ok(&lab.root, &["--db", db, "init", "What?"])
+        .trim()
+        .to_owned();
+    let (_, stdout, stderr) = lab_run(&lab, &["--db", db, "run", &p]);
+    lab.root = plain;
+    for output in [stdout, stderr] {
+        assert!(!output.contains(['\u{1b}', '\u{202e}']), "{output:?}");
+        assert!(!output.lines().any(|line| line.starts_with("status fake")));
     }
 }
