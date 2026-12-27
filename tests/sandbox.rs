@@ -127,7 +127,11 @@ fn spawn_in(scratch: &Path, script: &str) -> Spawn {
         sandbox: Sandbox {
             read: existing(&read),
             write: vec![],
-            execute: loader().into_iter().chain(["/bin".into()]).collect(),
+            // Ubuntu 26.04 links its basic commands to a directory outside /bin.
+            execute: loader()
+                .into_iter()
+                .chain(existing(&["/bin", "/usr/lib/cargo/bin"]))
+                .collect(),
             port: None,
         },
         group_file: None,
