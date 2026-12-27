@@ -37,27 +37,57 @@ synthesis by a model, macOS and Windows support for real providers.
 
 ## Isolation
 
-Each child process is restricted with Landlock before it executes. The ruleset
-allows read access to system libraries and the CLI's own installation, and read
-and write access only to an empty per-job scratch directory, that CLI's login
-files and the minimum state it cannot start without. The coordinator database,
-artifacts, repository, other CLIs' files and past session transcripts are not
-listed, so they are unreadable.
+Each child process is restricted in the kernel before it executes, without root.
+If the kernel cannot enforce all of it, real providers refuse to run.
 
-If the kernel cannot enforce the ruleset, real providers refuse to run.
+**Files (Landlock).** Read access to system libraries and the CLI's own
+installation; read and write access only to an empty per-job scratch directory,
+that CLI's login files and the minimum state it cannot start without. Execute
+rights only on the CLI binary and, where it needs it, the dynamic loader. The
+coordinator database, artifacts, repository, other CLIs' files and past session
+transcripts are not listed, so they are unreadable.
+
+**Network (Landlock, ABI 4).** A child may connect to one TCP port only, that of
+the job's proxy on 127.0.0.1, and may not listen.
+
+**System calls (seccomp).** Sockets are limited to IPv4 and IPv6 TCP and to
+connected local stream pairs. Also denied: TCP Fast Open, io_uring, reaching
+other processes (signals, ptrace, pidfd, priority and limits), shared memory and
+message queues, the kernel keyring, namespaces and mounts, leaving the process
+group, and changing permissions, ownership, times or attributes by path. Foreign
+system call ABIs kill the process. New files are created private.
+
+Review of the first runner showed why all of this is needed: with file rules
+alone, a child reached the user's service manager and the container daemon over
+Unix sockets and escaped, and local network services stayed reachable.
 
 Bubblewrap was rejected: on the owner's Ubuntu it needs a system change with
-root.
+root. Containers were rejected for now: they still need the proxy, and Docker
+adds a root daemon to the trusted base.
 
-Network access stays open. Landlock does not restrict Unix sockets, so tool
-restrictions below remain the defence against talking to local daemons.
+**Accepted residual risk.** A hijacked CLI can leak its own login token and
+prompt (drafts: to any public site). The port rule does not restrict the
+address, so hostile code could reach an outside server listening on the job's
+port. Whatever a child can write is untrusted afterwards. Kernel bugs and
+resource exhaustion remain.
+
+## Proxy
+
+The coordinator runs one filtering proxy per job. It accepts only CONNECT to
+port 443, resolves names itself, refuses non-public addresses and connects to the
+address it checked. Drafts may reach any public host, so they can cite sources.
+Reviews may reach only the CLI's provider hosts, so that instructions planted in
+a draft cannot send data elsewhere. This holds whatever the CLI's flags do.
+
+Real runs do not support an upstream proxy of the owner's yet and say so.
 
 ## Process contract
 
 - The binary is resolved from `PATH` and executed directly, never through a
   shell, so aliases such as `--dangerously-skip-permissions` cannot apply.
 - The environment is cleared. Only `HOME`, `PATH`, `USER`, `LANG`, `TERM` and
-  proxy variables are passed, so API keys never reach a child.
+  proxy variables pointing at the job's proxy are passed, so API keys never
+  reach a child.
 - The prompt goes through standard input, never the argument list.
 - Each child has its own process group, killed on timeout or cancel.
 - Output is read up to 1 MiB. Standard error is read and discarded.
@@ -85,8 +115,8 @@ billing configured on the owner's account is outside what the program can see.
 | Antigravity | no writes, no commands | `-p --mode plan --sandbox` |
 
 These are starting points taken from help texts and documentation. None has been
-run. Drafts may search and fetch; reviews may only search, so that instructions
-planted in a draft cannot send it to an arbitrary address.
+run. Drafts may search and fetch; reviews may only search. The proxy enforces the
+network side of this.
 
 ## Verification spike
 
@@ -103,9 +133,8 @@ the work continues. The verified flags and paths replace the table above.
 
 ## When a CLI is not usable
 
-A CLI is disabled if it can read outside its allowed paths, write outside scratch
-or run a command. If it only lacks a way to block page fetching during reviews,
-that gap is reported to the owner, who decides.
+A CLI is disabled if it cannot work inside these rules without weakening them,
+including one that needs the system keyring or ignores the proxy.
 
 `run` uses the CLIs that pass. It stops at a barrier with a list of the missing
 work, which the owner can provide with `submit` or `review`.
@@ -142,7 +171,7 @@ message where Landlock is unavailable.
 
 ## Dependencies
 
-Adds `landlock`. Adds `libc` for process groups.
+Adds `landlock`. Adds `libc` for process groups and the system call filter.
 
 ## Left to the builder
 

@@ -16,11 +16,13 @@
 - New dependencies: `landlock` and `libc` only, under `cfg(target_os = "linux")`. Other platforms build and run fake projects.
 - Automated tests never call a model. Real calls happen only in Task 2, announced to the owner before each round, at most 15 in total.
 - Never pass `--dangerously-skip-permissions` or `--dangerously-bypass-approvals-and-sandbox`. Never run a CLI through a shell.
-- Child environment: only `HOME`, `PATH`, `USER`, `LANG`, `TERM`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms.
+- Child environment: only `HOME`, `PATH`, `USER`, `LANG`, `TERM`, plus `HTTP_PROXY`, `HTTPS_PROXY` and lowercase forms set to the job proxy. Never `NO_PROXY`.
 - Default job timeout 600 s. Output limit `MAX_ARTIFACT_BYTES`.
 - No standard error or prompt text in any event.
 - Work on branch `feature/real-provider-adapters`, deliver by PR. Signed commits, no AI attribution.
 - `cargo fmt --check`, `cargo test --locked`, `cargo clippy --locked --all-targets -- -D warnings` pass before every commit.
+
+**Task order:** 1, 3, 7, 8, 2, 4, 5, 6. Tasks 7 and 8 were added after the Task 1 review changed the isolation design.
 
 ## Review Focus
 
@@ -74,6 +76,62 @@ Sandbox tests print "skipped: Landlock unavailable" and return when `supported()
 - [ ] **Step 4:** tests pass.
 - [ ] **Step 5:** Commit `Add Landlock-confined process runner`.
 
+### Task 7: Job proxy
+
+**Files:** Create `src/adapters/proxy.rs`. Modify `src/adapters/mod.rs`.
+
+**Interfaces (Produces):**
+
+```rust
+pub enum Hosts { AnyPublic, Only(Vec<String>) }
+pub struct Proxy;
+impl Proxy {
+    pub fn start(hosts: Hosts) -> std::io::Result<Proxy>;
+    pub fn port(&self) -> u16;            // bound on 127.0.0.1
+    pub fn refused(&self) -> Vec<String>; // "host:port" refused so far
+    pub fn contacted(&self) -> Vec<String>;
+}   // Drop stops the listener and open tunnels
+```
+
+`Only` entries match the host exactly, ignoring case and a trailing dot.
+
+- [ ] **Step 1: Write failing tests.** A test-only constructor injects the name resolver, the port and the upstream connector so no test needs the internet.
+
+| Test | Assertion |
+|------|-----------|
+| `tunnels_an_allowed_host` | 200, bytes flow both ways |
+| `refuses_other_ports` | CONNECT to 80 gets 403 |
+| `refuses_unlisted_host` | with `Only`, 403 and listed in `refused()` |
+| `refuses_non_public_addresses` | 127/8, 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, 0/8, multicast, `::1`, `fc00::/7`, `fe80::/10` and IPv4-mapped forms of these |
+| `refuses_name_resolving_to_private_address` | and also when only one of several addresses is private |
+| `refuses_non_connect_requests` | GET gets 405 |
+| `refuses_oversized_request` | headers over 8 KiB are dropped |
+| `drop_closes_tunnels` | |
+
+- [ ] **Step 2:** tests fail.
+- [ ] **Step 3:** Implement with std threads. Connect to the checked `SocketAddr`, never resolve twice. Cap concurrent connections at 64 and give the request line and headers a 10 s timeout.
+- [ ] **Step 4:** tests pass.
+- [ ] **Step 5:** Commit `Add filtering job proxy`.
+
+### Task 8: Tighten the sandbox
+
+**Files:** Modify `src/adapters/{sandbox.rs,seccomp.rs,process.rs}`, `tests/sandbox.rs`.
+
+**Interfaces (Produces):**
+
+```rust
+pub struct Sandbox { pub read: Vec<PathBuf>, pub write: Vec<PathBuf>,
+    pub execute: Vec<PathBuf>, pub port: Option<u16> }
+```
+
+`port: Some(p)` allows TCP connect to `p` only and sets the proxy variables to `http://127.0.0.1:p`; `None` allows no TCP. Read and write paths are not executable.
+
+- [ ] **Step 1: Write failing tests**, one per row, each with an unconfined positive control where the host allows it: connect to another local TCP port; bind and listen; UDP send; TCP Fast Open (`MSG_FASTOPEN`); MPTCP; netlink and vsock sockets; signal to a process outside the child's group; `prlimit` and priority change on another process; SysV shared memory; POSIX message queue; `keyctl`; `chmod`, `setxattr` and `utime` on an unlisted file; `setsid` and `setpgid`; executing a binary not listed; executing a file written to scratch; `unshare`; new file mode is 0600; a thread and a child process still start; connect to the allowed port succeeds.
+- [ ] **Step 2:** tests fail.
+- [ ] **Step 3:** Implement. Landlock ABI V4 as a hard requirement, handling `ConnectTcp` and `BindTcp`. seccomp keeps the existing arch and x32 kill, then: `socket` only `AF_INET`/`AF_INET6` + `SOCK_STREAM` + protocol 0 or TCP; `sendto`/`sendmsg`/`sendmmsg` reject `MSG_FASTOPEN`; deny with `EPERM` io_uring, ptrace, `process_vm_*`, `pidfd_open`/`getfd`/`send_signal`, kcmp, SysV IPC, `mq_*`, `keyctl`/`add_key`/`request_key`, bpf, `perf_event_open`, userfaultfd, `unshare`, `setns`, mount calls, `setsid`, `setpgid`, `tkill`, `rt_*sigqueueinfo`, `setpriority`, `ioprio_set`, scheduler setters, path `chmod` (including `fchmodat2`), `chown`, xattr and `utime` calls (allow `fchmod`); `kill` only 0, own pid or own group; `tgkill`, `prlimit64`, `sched_setaffinity` own pid only (the last two also 0); deny `F_SETOWN`, `F_SETOWN_EX`, `FIOSETOWN`, `SIOCSPGRP`, `TIOCSTI`, `TIOCLINUX`; `clone` with namespace flags denied and `clone3` returns `ENOSYS`. `umask(077)` in `pre_exec`. Group the rules so the filter stays readable and table-driven.
+- [ ] **Step 4:** all tests pass, including the earlier sandbox tests (adjust those the new rules change, such as TCP staying open).
+- [ ] **Step 5:** Commit `Restrict network, syscalls and execution in the sandbox`.
+
 ### Task 2: Verification spike (real calls)
 
 **Files:** Create `src/adapters/cli.rs`, `tests/spike.rs`. Modify the spec.
@@ -87,6 +145,7 @@ pub struct CliSpec {
     pub verified_version: &'static str,
     pub draft_args: &'static [&'static str],
     pub review_args: &'static [&'static str],
+    pub hosts: &'static [&'static str],       // provider hosts allowed in reviews
 }
 impl CliSpec { pub fn sandbox(&self, home: &Path, binary: &Path) -> Sandbox; }
 pub const SPECS: [CliSpec; 3];
@@ -97,6 +156,7 @@ Tests are `#[ignore]` and also require `OC_SPIKE=1`, so no ordinary command can 
 - [ ] **Step 1:** Read each CLI's help and official docs; write `SPECS` from the spec's starting flags and the smallest path list that could work.
 - [ ] **Step 2:** For each CLI, without model calls, run its version and login-status commands inside the sandbox. Widen `read` paths one at a time until they work. Record why each path is needed.
 - [ ] **Step 3:** Tell the owner the command and the number of calls, then run `OC_SPIKE=1 cargo test --test spike <agent> -- --ignored --nocapture`. Checks: an answer comes back; asked to read a decoy, the answer lacks its content; asked to write a file and run a command, nothing appears; a second call still works; in review mode, a request to fetch a unique URL is refused or reported.
+- [ ] **Step 3b:** Each call runs through a proxy. Record `contacted()` to fill `hosts`; do not allow `*.googleapis.com` as a whole. Also check that the CLI uses the proxy, that login refresh works, and that no denied system call or path is needed; widen one rule at a time and report it.
 - [ ] **Step 4:** Update the spec's tool table and `SPECS` with what passed. A CLI that failed is marked disabled with the reason. Report to the owner before continuing.
 - [ ] **Step 5:** Commit `Verify agent CLIs inside the sandbox`.
 
