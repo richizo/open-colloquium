@@ -1,7 +1,9 @@
 # Architecture
 
 Coordinator owns protocol state and the identity map. Providers handle model
-execution. The presentation layer renders progress without owning state.
+execution. The presentation layer renders progress without owning state. The
+diagram shows the target; Herdr panes, evidence, revisions and synthesis are
+planned.
 
 ```mermaid
 flowchart TD
@@ -22,8 +24,34 @@ flowchart TD
 - protocol: events, replay and decisions; no I/O
 - store: hash-chained, append-only SQLite event log
 - artifacts: content-addressed draft and review files
-- adapters: provider trait, cancellation and the fake provider
+- adapters: provider trait, cancellation, the fake provider and the agent CLIs
+  - cli: how each CLI is found, checked, confined and called; `doctor` uses it
+  - sandbox, seccomp: Landlock rules and the system call filter
+  - process: one child process with bounded time and output
+  - proxy: filtering CONNECT proxy, the child's intended way to the network
+  - home, tree: locking and emptying of each CLI's private home
 - coordinator: use cases, packet construction and job execution
+
+## Real runs
+
+`run` checks every CLI, announces the largest number of calls and needs
+`--confirm-model-calls`. It then runs one job at a time. For each job it:
+
+1. records `JobStarted` with the provider name and CLI version;
+2. locks and empties the CLI's private home, and confirms a subscription login;
+3. starts a proxy for this job and the CLI in the sandbox, with the prompt on
+   standard input;
+4. stores the output as a draft or review, or records a failure category.
+
+A job without a usable CLI is skipped. If that leaves a barrier incomplete, the
+run stops there and lists the commands for the missing work. A job that a dead
+coordinator left running is recorded as interrupted by the next run and keeps its
+used attempt.
+
+Antigravity is disabled
+([#4](https://github.com/richizo/open-colloquium/issues/4)). The reasons for this
+design are in the
+[adapters design](superpowers/specs/2026-12-26-real-provider-adapters-design.md).
 
 Planned: herdr (automation backend), evidence (manifest and redacted
 distribution), reporting (provenance, dissent and synthesis) and policy (budget,

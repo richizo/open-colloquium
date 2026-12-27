@@ -177,12 +177,12 @@
     <div>
       <p class="eyebrow">A local-first AI research coordinator</p>
       <h1 id="hero-title">Independent inquiry.<br><em>Collective intelligence.</em></h1>
-      <p class="lede">Bring Codex, Claude Code and Google Antigravity into a structured research process: independent investigations, blind peer review and an evidence-driven synthesis. You remain the director.</p>
+      <p class="lede">Bring Codex, Claude Code and Google Antigravity into a structured research process: independent investigations, blind peer review and a packet for an evidence-driven synthesis. You remain the director.</p>
       <div class="actions">
         <a class="button primary" href="#quick-start">Get started <span aria-hidden="true">↓</span></a>
         <a class="button secondary" href="https://github.com/richizo/open-colloquium">View source <span aria-hidden="true">↗</span></a>
       </div>
-      <p class="stage"><strong>v0.1.0</strong> · Early prototype · Manual agent workflow</p>
+      <p class="stage"><strong>v0.1.0</strong> · Early prototype · Claude Code and Codex on Linux, Antigravity by hand</p>
     </div>
     <div class="council" aria-labelledby="council-title">
       <div class="council-head"><h2 id="council-title">The research council</h2><span>3 AGENTS</span></div>
@@ -214,12 +214,12 @@
   <section class="content" id="protocol" aria-labelledby="protocol-title">
     <div class="section-heading">
       <h2 id="protocol-title">A disciplined process<br>for better questions.</h2>
-      <p>The coordinator enforces two submission barriers so that every initial report is independent and every peer has the opportunity to challenge the evidence.</p>
+      <p>The coordinator enforces two submission barriers: no review packet before all three drafts, no synthesis packet before all six reviews. When you run agents by hand, keeping their drafts independent is up to you.</p>
     </div>
     <div class="steps">
-      <article class="step"><span class="step-num">01 / Investigate</span><h3>Independent drafts</h3><p>Each agent receives the same research question. Its first submission is immutable and hidden from the other agents until the barrier is complete.</p></article>
+      <article class="step"><span class="step-num">01 / Investigate</span><h3>Independent drafts</h3><p>Each agent receives the same research question. Its first submission is immutable, and the coordinator releases it to the others only when all three drafts are in.</p></article>
       <article class="step"><span class="step-num">02 / Release</span><h3>Blind packets</h3><p>Only after all three reports arrive does the coordinator create review packets with opaque aliases, excluding the reviewer's own draft.</p></article>
-      <article class="step"><span class="step-num">03 / Challenge</span><h3>Cross-review</h3><p>Each agent critiques the other two reports, looking for weak assumptions, missing evidence and counterarguments. Review transfer is manual today.</p></article>
+      <article class="step"><span class="step-num">03 / Challenge</span><h3>Cross-review</h3><p>Each agent critiques the other two reports, looking for weak assumptions, missing evidence and counterarguments. Antigravity's reviews are added by hand today.</p></article>
       <article class="step"><span class="step-num">04 / Synthesize</span><h3>Evidence, not votes</h3><p>After six reviews, a synthesis packet gathers the anonymous reports and critiques, with instructions to preserve dissent and open questions.</p></article>
     </div>
   </section>
@@ -228,27 +228,28 @@
     <div class="status-intro">
       <p class="eyebrow">Project status</p>
       <h2 id="status-title">Built in Rust.<br>Designed for the terminal.</h2>
-      <p>SQLite keeps a hash-chained, append-only event log locally. The target architecture keeps orchestration separate from model execution, with Herdr as the planned terminal workspace.</p>
+      <p>SQLite keeps a hash-chained, append-only event log locally. The chain detects edits, but not a rewrite of the whole chain. The target architecture keeps orchestration separate from model execution, with Herdr as the planned terminal workspace.</p>
       <div class="actions"><a class="button secondary" href="https://github.com/richizo/open-colloquium/blob/main/docs/ARCHITECTURE.md">Architecture ↗</a></div>
     </div>
     <div class="status-grid">
-      <article class="status-card"><h3>Available in the prototype</h3><ul><li>Hash-chained event log and verification</li><li>Write-once drafts and submission barriers</li><li>Blind review and synthesis packets</li><li>Full protocol run with fake providers</li></ul></article>
-      <article class="status-card"><h3>Planned milestones</h3><ul><li>Real agent execution and Herdr integration</li><li>Controlled document and evidence exchange</li><li>Rebuttal, revision and workspace isolation</li></ul></article>
-      <p class="note"><strong>Research integrity:</strong> blind review is a logical protocol, not an operating-system security boundary. Report style or self-identifying content can still reveal an author.</p>
+      <article class="status-card"><h3>Available in the prototype</h3><ul><li>Hash-chained event log and verification</li><li>Write-once drafts and submission barriers</li><li>Blind review and synthesis packets</li><li>Drafts and reviews by Claude Code and Codex in a Linux sandbox, checked with manual probes but not yet in a full real run</li><li>Drafts and reviews with fake providers, without model calls</li></ul></article>
+      <article class="status-card"><h3>Planned milestones</h3><ul><li>Antigravity driver and Herdr integration</li><li>Controlled document and evidence exchange</li><li>Rebuttal, revision and the synthesis itself</li></ul></article>
+      <p class="note"><strong>Research integrity:</strong> only agents started by the coordinator are sandboxed. For agents you run by hand, blind review is a logical protocol, not a security boundary. Report style or self-identifying content can still reveal an author.</p>
     </div>
   </section>
 
   <section class="content quick" id="quick-start" aria-labelledby="start-title">
     <div>
       <h2 id="start-title">Start a conversation.</h2>
-      <p>Use a stable Rust toolchain and a private working directory. Run the coordinator locally and pass prompts and reports to your agents by hand.</p>
-      <div class="actions"><a class="button primary" href="https://github.com/richizo/open-colloquium#quick-start">Full quick start ↗</a></div>
+      <p>Use a stable Rust toolchain and a private working directory. Real agents need Linux with Landlock ABI 4 and one login per CLI. You can also pass prompts and reports by hand.</p>
+      <div class="actions"><a class="button primary" href="https://github.com/richizo/open-colloquium#run-with-real-agents">Full quick start ↗</a></div>
     </div>
     <div class="terminal" aria-label="Terminal quick start">
       <div class="terminal-top"><span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span><b>Terminal</b></div>
       <pre><code>git clone https://github.com/richizo/open-colloquium
 cd open-colloquium
 cargo test
+cargo run -- doctor
 cargo run -- init 'What should we investigate?'</code></pre>
     </div>
   </section>

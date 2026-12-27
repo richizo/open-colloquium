@@ -4,8 +4,8 @@
 
 A local-first research coordinator for independent AI investigations, blind peer
 review, and evidence-driven decisions. Designed for terminal workflows and
-future integration with Herdr, using existing authenticated Claude Code, Codex,
-and Google Antigravity sessions where supported by their plans.
+future integration with Herdr. It calls Claude Code and Codex with your own
+subscription logins. Google Antigravity takes part by hand for now.
 
 Project site: <https://richizo.github.io/open-colloquium/>
 
@@ -14,9 +14,15 @@ Project site: <https://richizo.github.io/open-colloquium/>
 Early prototype (v0.1.0). The Rust CLI records every state change in an
 append-only, hash-chained event log and keeps drafts and reviews as
 content-addressed files. It implements the submission and review barriers,
-blind review and synthesis packets, cancellation, verification, and a full run
-with fake providers. Real agent execution, document exchange, revisions and
+blind review and synthesis packets, cancellation and verification. `run` fills
+in drafts and reviews with Claude Code and Codex in a sandbox, or with generated
+text in a fake project. The synthesis itself, document exchange, revisions and
 Herdr automation are planned, not implemented.
+
+Real providers were checked with manual probes of each CLI. A full real run from
+question to synthesis packet has not been done yet. Antigravity is disabled
+because it needs to listen on a local port, which the sandbox denies
+([#4](https://github.com/richizo/open-colloquium/issues/4)).
 
 Databases created before the event log are not supported; use a new `--db` path.
 
@@ -46,9 +52,10 @@ The coordinator is the sole owner of the identity map. Agents receive only
 phase-specific inputs and approved artifacts, not direct database access.
 SQLite stores the event log, the only source of protocol state. The artifact
 store next to it holds drafts and reviews. The hash chain detects corruption and
-naive edits (every read checks it), but not someone with write access who rewrites the whole chain or
-removes its newest events. Backups, encryption and OS-enforced workspace
-isolation are hardening goals, not guarantees.
+naive edits (every read checks it), but not someone with write access who
+rewrites the whole chain or removes its newest events. Agents started by `run`
+are confined by the kernel; agents that you run by hand are not. Backups and
+encryption are hardening goals, not guarantees.
 
 ## Research and blind peer-review workflow
 
@@ -65,19 +72,96 @@ flowchart TD
     F --> G[Each agent reviews the other two reports]
     G --> H{All six reviews submitted?}
     H -->|Yes| I[Revision and rebuttal - planned]
-    I --> J[Auditable synthesis]
+    I --> J[Auditable synthesis - planned, packet only today]
     J --> K[Consensus, dissent, evidence and next steps]
 ```
 
 Both barriers block progression until their required submissions arrive. Initial
 reports remain immutable. Blind review reduces attribution bias but does not
-prevent inference from writing style or self-identifying content. Automated
-agent execution, controlled artifact exchange, revisions, and Herdr integration
-are planned; the current CLI supports manual submission and packet generation.
+prevent inference from writing style or self-identifying content.
 
-## Quick start
+## Run with real agents
 
-Install a stable Rust toolchain. Work in a private directory:
+Requirements:
+
+- Linux on x86_64 or aarch64 (aarch64 is untested), with Landlock ABI 4 enabled
+  in the kernel (Linux 6.7 or later). There is no unconfined fallback.
+- A stable Rust toolchain.
+- `claude` and `codex` on `PATH`, each with a subscription. API key logins are
+  refused. `codex` must be installed as its complete package.
+- No `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` set. Upstream proxies are not
+  supported yet.
+
+### Log in once
+
+Each CLI gets a private home, separate from your usual login:
+
+```sh
+mkdir -m 700 -p ~/.config/open-colloquium ~/.config/open-colloquium/claude ~/.config/open-colloquium/codex
+CLAUDE_CONFIG_DIR=~/.config/open-colloquium/claude command claude auth login
+CODEX_HOME=~/.config/open-colloquium/codex command codex login
+```
+
+`command` bypasses shell aliases, which could add flags. If `XDG_CONFIG_HOME` is
+set, use it instead of `~/.config`. Keep nothing else in these directories:
+`doctor` and `run` delete everything there except the login file.
+
+### Check the setup
+
+```sh
+cargo run -q -- doctor
+```
+
+It shows whether the sandbox is available and, for each CLI, its binary, version,
+private home, login type and status. No model is called.
+
+The verified versions are Claude Code 2.1.358 and Codex 0.180.0. `run` skips any
+other version unless you add `--allow-unverified-version`. The tool restrictions
+were not checked with other versions.
+
+### Run
+
+```sh
+PROJECT=$(cargo run -q -- init 'What should we investigate?')
+cargo run -q -- run "$PROJECT"                         # shows the number of calls and stops
+cargo run -q -- run "$PROJECT" --confirm-model-calls   # calls the models
+```
+
+The announced number is a ceiling: this run starts no more jobs than that. One
+job is one CLI call, which can use several model requests and searches. Each job
+stops after 600 seconds, or after `--timeout <SECS>`.
+
+Without Antigravity, a run stops at each barrier, exits with an error and prints
+the commands for the missing work. Give Antigravity the prompt in a separate
+session, save its answer and continue:
+
+```sh
+mkdir -p runs
+cargo run -q -- prompt "$PROJECT" > runs/question.md
+cargo run -q -- submit "$PROJECT" antigravity runs/antigravity-draft.md
+cargo run -q -- run "$PROJECT" --confirm-model-calls   # Claude and Codex reviews
+cargo run -q -- review-packet "$PROJECT" antigravity > runs/review-antigravity.md
+# Once for each of the two aliases in the packet:
+cargo run -q -- review "$PROJECT" antigravity '<alias>' runs/review.md
+cargo run -q -- synthesis-packet "$PROJECT" > runs/synthesis.md
+```
+
+**Do not show the output of `run` to a participating agent**, and do not start
+`run` from its session. The output pairs reviewers with aliases, which reveals
+who wrote which draft. Give an agent only the output of `prompt` or its own
+`review-packet`.
+
+Each job has three attempts over all runs, and a real run uses at most one of
+them. A failed or interrupted job (Ctrl-C, or a killed coordinator) uses one.
+Run the same command again to retry. After three, add the work with `submit` or
+`review`.
+
+See the [security model](docs/SECURITY.md) for what the sandbox does not cover.
+
+## Run by hand
+
+This needs no agent CLI setup. Install a stable Rust toolchain and work in a
+private directory:
 
 ```sh
 cargo test
@@ -100,7 +184,9 @@ cargo run -- status "$PROJECT"
 cargo run -- synthesis-packet "$PROJECT" > runs/synthesis.md
 ```
 
-Keep the coordinator database and source drafts inaccessible to reviewer agents.
+Here the coordinator cannot check that the drafts are independent: that depends on
+how you run the agents. Keep the coordinator database and source drafts
+inaccessible to reviewer agents.
 A shared OS account with unrestricted file access is not a security boundary.
 The current prototype strips author metadata at export but cannot guarantee
 anonymity if the report content itself identifies its author.
@@ -110,7 +196,7 @@ anonymity if the report content itself identifies its author.
 ```sh
 cargo run -- verify "$PROJECT"   # check the event chain and artifact hashes
 cargo run -- cancel "$PROJECT"   # stop a project for good
-# Exercise the whole protocol without calling any model:
+# Fill in drafts and reviews with generated text, without calling any model:
 cargo run -- run "$(cargo run -q -- init --fake 'Dry run')"
 ```
 
