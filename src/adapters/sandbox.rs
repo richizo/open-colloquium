@@ -13,11 +13,19 @@
 //! - reading metadata of any path the user can reach: whether it exists, its size, mode, owner,
 //!   times and extended attributes. Watching a directory also reveals the names of files that
 //!   change in it.
-//! - changing the mode of any file that the child can open, even if it is only readable
+//! - changing the mode and times of any file that the child can open, even if it is only listed
+//!   as readable, as far as the user's own permissions allow. It can also take locks and leases
+//!   on such a file, which can delay other programs that use it.
 //! - learning which processes exist, and their priority and scheduling
 //! - processor time, memory, disk space and the number of processes, which have no limit here
 //! - outliving a coordinator that is killed before it can kill the group: only the first process
 //!   gets a signal then, and it can turn that off
+//! - crash dumps: they are off by default, but hostile code can lower its core size limit to 0,
+//!   and then a system crash handler that reads from a pipe receives its memory. The same happens
+//!   if the coordinator was started with a hard limit of 0.
+//!
+//! A side effect for honest programs: only the first process and the whole group can be signalled,
+//! so a child cannot stop its own subprocesses one by one.
 
 use std::path::PathBuf;
 
@@ -145,6 +153,7 @@ mod linux {
                 close_inherited_on_exec()?;
                 require_own_group()?;
                 libc::umask(0o077);
+                limit_core_dumps()?;
                 let denied = || io::Error::from_raw_os_error(libc::EPERM);
                 let status = ruleset
                     .take()
@@ -169,6 +178,25 @@ mod linux {
             // The parent may have died before the signal was armed.
             if libc::getppid() as u32 != parent {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+        }
+        Ok(())
+    }
+
+    /// A limit of 1 is the value for which the kernel skips a crash handler that reads dumps from
+    /// a pipe. With 0 it would still start one, which would receive the child's memory.
+    fn limit_core_dumps() -> io::Result<()> {
+        // SAFETY: both calls get a valid rlimit.
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // A hard limit of 0 cannot be raised without privileges.
+            limit.rlim_max = limit.rlim_max.min(1);
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
+                return Err(io::Error::last_os_error());
             }
         }
         Ok(())

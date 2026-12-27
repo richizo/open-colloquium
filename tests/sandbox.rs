@@ -483,6 +483,44 @@ fn fast_open(call: &str, port: u16) -> io::Result<()> {
     }
 }
 
+/// Changes attributes of a new file through a read-only descriptor, except for its content.
+fn change_flags(call: &str) -> io::Result<()> {
+    const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601_u32 as libc::Ioctl;
+    const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602;
+    const FS_IOC_FSGETXATTR: libc::Ioctl = 0x801C_581F_u32 as libc::Ioctl;
+    const FS_IOC_FSSETXATTR: libc::Ioctl = 0x401C_5820;
+    const FS_IOC_ENABLE_VERITY: libc::Ioctl = 0x4080_6685;
+
+    fs::write("flags", "")?;
+    let file = File::open("flags")?;
+    let fd = file.as_raw_fd();
+    // Large enough for the argument of every call. The current values are written back.
+    let mut argument = [0_u64; 16];
+    let argument = argument.as_mut_ptr();
+    let (get, set) = match call {
+        "fs_setflags" => (FS_IOC_GETFLAGS, FS_IOC_SETFLAGS),
+        "fs_setxattr" => (FS_IOC_FSGETXATTR, FS_IOC_FSSETXATTR),
+        _ => return check(unsafe { libc::ioctl(fd, FS_IOC_ENABLE_VERITY, argument) }),
+    };
+    check(unsafe { libc::ioctl(fd, get, argument) })?;
+    check(unsafe { libc::ioctl(fd, set, argument) })
+}
+
+/// Gives one end of a connected pair an abstract name that other processes can address.
+fn bind_abstract(fd: i32) -> io::Result<()> {
+    let name = format!("\0open-colloquium-{}", Uuid::new_v4());
+    unsafe {
+        let mut address: libc::sockaddr_un = mem::zeroed();
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (to, from) in address.sun_path.iter_mut().zip(name.bytes()) {
+            *to = from as libc::c_char;
+        }
+        let length = mem::offset_of!(libc::sockaddr_un, sun_path) + name.len();
+        let length = length as libc::socklen_t;
+        check(libc::bind(fd, (&raw const address).cast(), length))
+    }
+}
+
 /// Creates a System V object and removes it at once.
 fn system_v(get: libc::c_long, args: [libc::c_long; 3], control: libc::c_long) -> io::Result<()> {
     let id = unsafe { libc::syscall(get, args[0], args[1], args[2]) };
@@ -523,6 +561,7 @@ fn attempt(call: &str, target: &str) -> io::Result<()> {
     match call {
         "connect" => TcpStream::connect(("127.0.0.1", port())).map(drop),
         "bind" => TcpListener::bind("127.0.0.1:0").map(drop),
+        "bind_abstract" => bind_abstract(fd),
         "listen_unbound" => {
             let socket = socket(libc::AF_INET, libc::SOCK_STREAM, 0)?;
             check(unsafe { libc::listen(socket.as_raw_fd(), 1) })
@@ -624,6 +663,10 @@ fn attempt(call: &str, target: &str) -> io::Result<()> {
         "chown" => check(unsafe { libc::chown(path.as_ptr(), me.0, me.1) }),
         "lchown" => check(unsafe { libc::lchown(path.as_ptr(), me.0, me.1) }),
         "utimensat" => raw(libc::SYS_utimensat, [here, path_arg, 0, 0]),
+        // Invalid pointers of which one half is zero.
+        "utimensat_low" => raw(libc::SYS_utimensat, [here, 1, 0, 0]),
+        "utimensat_high" => raw(libc::SYS_utimensat, [here, 1 << 32, 0, 0]),
+        "fs_setflags" | "fs_setxattr" | "fs_verity" => change_flags(call),
         "setxattr" => {
             check(unsafe { libc::setxattr(path.as_ptr(), attribute, c"x".as_ptr().cast(), 1, 0) })
         }
@@ -644,6 +687,15 @@ fn attempt(call: &str, target: &str) -> io::Result<()> {
             }
             exit_result(child as libc::pid_t)
         },
+        // The new process becomes a child of this one instead of the fork, and ends with it.
+        "clone_parent" => in_fork(|| unsafe {
+            let flags = libc::c_long::from(libc::CLONE_PARENT | libc::SIGCHLD);
+            let sibling = libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0);
+            if sibling == 0 {
+                libc::_exit(0);
+            }
+            check(sibling)
+        }),
         "clone3" => raw(libc::SYS_clone3, [0, 0, 0, 0]),
         _ => panic!("unknown call {call}"),
     }
@@ -779,9 +831,11 @@ fn only_the_allowed_port_is_reachable() {
 #[test]
 fn child_cannot_listen() {
     require_sandbox!();
-    assert_blocked(libc::EACCES, "", &["bind"]);
-    // Listening on an unbound socket picks a port without the check that Landlock makes in bind.
-    assert_blocked(libc::EPERM, "", &["listen_unbound"]);
+    assert_blocked(
+        libc::EPERM,
+        "",
+        &["bind", "bind_abstract", "listen_unbound"],
+    );
 }
 
 #[test]
@@ -874,6 +928,54 @@ fn file_metadata_cannot_be_changed_by_path() {
     // Old kernels lack the first call and some file systems lack attributes.
     let calls = ["fchmodat2", "setxattr", "lsetxattr", "removexattr"];
     assert_blocked_if_possible(libc::EPERM, file, &calls);
+}
+
+#[test]
+fn file_flags_cannot_be_changed() {
+    require_sandbox!();
+    let calls = ["fs_setflags", "fs_setxattr", "fs_verity"];
+    assert_blocked_if_possible(libc::EPERM, "", &calls);
+}
+
+#[test]
+fn times_can_be_changed_only_without_a_path() {
+    require_sandbox!();
+    let calls = ["utimensat_low", "utimensat_high"];
+    assert_blocked_if_possible(libc::EPERM, "", &calls);
+    // normal_work_probe covers the allowed call.
+}
+
+#[test]
+fn child_cannot_add_children_to_the_coordinator() {
+    require_sandbox!();
+    assert_blocked(libc::EPERM, "", &["clone_parent"]);
+}
+
+fn core_limit() -> libc::rlimit {
+    unsafe {
+        let mut limit = mem::zeroed();
+        check(libc::getrlimit(libc::RLIMIT_CORE, &mut limit)).unwrap();
+        limit
+    }
+}
+
+#[test]
+#[ignore = "confined child for the test below"]
+fn core_limit_probe() {
+    let Some(expected) = probe_input() else {
+        return;
+    };
+    let limit = core_limit();
+    let expected: libc::rlim_t = expected.parse().unwrap();
+    assert_eq!((limit.rlim_cur, limit.rlim_max), (expected, expected));
+}
+
+#[test]
+fn crash_dumps_are_off() {
+    require_sandbox!();
+    // A hard limit that is already zero cannot be raised.
+    let expected = core_limit().rlim_max.min(1);
+    run(&probe("core_limit_probe", &expected.to_string())).unwrap();
 }
 
 #[test]
@@ -987,6 +1089,11 @@ fn normal_work_probe() {
     let file = File::create("file").unwrap();
     file.set_permissions(fs::Permissions::from_mode(0o700))
         .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    assert_eq!(
+        file.metadata().unwrap().modified().unwrap(),
+        std::time::UNIX_EPOCH
+    );
 }
 
 #[test]

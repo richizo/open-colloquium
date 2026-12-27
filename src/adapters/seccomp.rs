@@ -37,6 +37,10 @@ mod arch {
     const F_SETOWN_EX: c_int = 15;
     const FIOSETOWN: u32 = 0x8901;
     const SIOCSPGRP: u32 = 0x8902;
+    // From linux/fs.h and linux/fsverity.h, for 64-bit processes.
+    const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
+    const FS_IOC_FSSETXATTR: u32 = 0x401C_5820;
+    const FS_IOC_ENABLE_VERITY: u32 = 0x4080_6685;
 
     const DENIED: &[&[c_long]] = &[
         OTHER_PROCESSES,
@@ -101,7 +105,9 @@ mod arch {
         libc::SYS_bpf,
         libc::SYS_perf_event_open,
         libc::SYS_userfaultfd,
-        // Landlock checks bind, but listening on an unbound socket picks a port without it.
+        // Landlock covers only TCP here: an end of a local pair could take an abstract name, and
+        // listening on an unbound socket picks a port.
+        libc::SYS_bind,
         libc::SYS_listen,
     ];
 
@@ -131,7 +137,6 @@ mod arch {
         libc::SYS_removexattr,
         libc::SYS_lremovexattr,
         libc::SYS_fremovexattr,
-        libc::SYS_utimensat,
     ];
 
     #[cfg(target_arch = "x86_64")]
@@ -171,7 +176,9 @@ mod arch {
         (libc::SYS_tgkill, &[Check::OneOf(0, &[Value::OwnPid])]),
         (libc::SYS_prlimit64, &[CALLER]),
         (libc::SYS_sched_setaffinity, &[CALLER]),
-        // These make the kernel send signals to the process that they name.
+        // Without a path the call changes the times of an open file, as futimens does.
+        (libc::SYS_utimensat, &[Check::Null(1)]),
+        // F_SETOWN, FIOSETOWN and their variants make the kernel signal the process they name.
         (
             libc::SYS_fcntl,
             &[Check::NoneOf(
@@ -188,16 +195,22 @@ mod arch {
                     SIOCSPGRP,
                     libc::TIOCSTI as u32,
                     libc::TIOCLINUX as u32,
+                    // These change a file even through a read-only descriptor.
+                    FS_IOC_SETFLAGS,
+                    FS_IOC_FSSETXATTR,
+                    FS_IOC_ENABLE_VERITY,
                 ],
             )],
         ),
-        (libc::SYS_clone, &[Check::NoBits(0, NAMESPACES)]),
+        (libc::SYS_clone, &[Check::NoBits(0, CLONE_FLAGS)]),
     ];
 
     const STREAM: Check = Check::OneOfMasked(1, 0xf, &[value(libc::SOCK_STREAM)]);
     const CALLER: Check = Check::OneOf(0, &[value(0), Value::OwnPid]);
     const FAST_OPEN: u32 = libc::MSG_FASTOPEN as u32;
-    const NAMESPACES: u32 = (libc::CLONE_NEWNS
+    /// New namespaces, and children that the coordinator would have to reap.
+    const CLONE_FLAGS: u32 = (libc::CLONE_PARENT
+        | libc::CLONE_NEWNS
         | libc::CLONE_NEWCGROUP
         | libc::CLONE_NEWUTS
         | libc::CLONE_NEWIPC
@@ -205,14 +218,16 @@ mod arch {
         | libc::CLONE_NEWPID
         | libc::CLONE_NEWNET) as u32;
 
-    /// A condition on the argument with the given index. The kernel reads all arguments checked
-    /// here as 32-bit integers, so only their low half is compared.
+    /// A condition on the argument with the given index. Except for `Null`, the kernel reads the
+    /// arguments checked here as 32-bit integers, so only their low half is compared.
     enum Check {
         OneOf(usize, &'static [Value]),
         /// Compares only the bits in the mask.
         OneOfMasked(usize, u32, &'static [Value]),
         NoneOf(usize, &'static [u32]),
         NoBits(usize, u32),
+        /// The argument is a null pointer.
+        Null(usize),
     }
 
     #[derive(Clone, Copy)]
@@ -231,6 +246,7 @@ mod arch {
     const NUMBER: usize = offset_of!(libc::seccomp_data, nr);
     const ARCH: usize = offset_of!(libc::seccomp_data, arch);
 
+    /// Offset of the low half of an argument. The high half follows it.
     const fn argument(index: usize) -> usize {
         offset_of!(libc::seccomp_data, args) + index * 8
     }
@@ -348,6 +364,12 @@ mod arch {
                     jump(ANY_BIT, bits, 0, 1),
                     give(DENY),
                 ]),
+                Check::Null(index) => {
+                    for half in [argument(index), argument(index) + 4] {
+                        self.program
+                            .extend([load(half), jump(EQUAL, 0, 1, 0), give(DENY)]);
+                    }
+                }
             }
         }
 
