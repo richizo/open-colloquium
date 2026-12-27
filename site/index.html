@@ -4,59 +4,266 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; manifest-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-  <meta name="description" content="Local-first coordinator for independent AI investigations and blind peer review.">
-  <title>Open Colloquium</title>
+  <meta name="description" content="A local-first Rust coordinator for independent AI investigation, blind peer review and evidence-driven decisions.">
+  <title>Open Colloquium — Independent inquiry. Collective intelligence.</title>
   <link rel="icon" href="brand/favicon/favicon.svg" type="image/svg+xml">
   <link rel="alternate icon" href="brand/favicon/favicon.ico" sizes="any">
   <link rel="apple-touch-icon" href="brand/favicon/apple-touch-icon.png">
   <link rel="manifest" href="brand/site.webmanifest">
   <meta name="theme-color" content="#203B35">
   <style>
-    :root { color-scheme: light dark; --fg: #203B35; --bg: #F8F5EE; --muted: #4d625d; --line: #AA7946; --accent: #203B35; }
-    @media (prefers-color-scheme: dark) {
-      :root { --fg: #F8F5EE; --bg: #14241f; --muted: #bfc9c4; --line: #AA7946; --accent: #F8F5EE; }
+    :root {
+      color-scheme: light dark;
+      --paper: #F8F5EE; --ink: #203B35; --muted: #526660; --bronze: #8c6035;
+      --line: #d7d5ca; --surface: #fffdf8; --soft: #eeebe2;
+      --forest: #203B35; --ivory: #F8F5EE; --panel-line: #567069;
+      --serif: Georgia, 'Times New Roman', serif;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
     }
-    body { margin: 0; background: var(--bg); color: var(--fg); font: 1.05rem/1.6 system-ui, sans-serif; }
-    main { max-width: 44rem; margin: 0 auto; padding: 3rem 1.25rem; }
-    h1 { margin: 0 0 1rem; }
-    h1 img { display: block; width: 100%; max-width: 26rem; height: auto; }
-    h2 { margin-top: 2.5rem; border-bottom: 1px solid var(--line); padding-bottom: .3rem; font-size: 1.3rem; }
-    a { color: var(--accent); }
-    .lead { color: var(--muted); font-size: 1.2rem; }
-    pre { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; padding: 1rem; font-size: .9rem; }
+    @media (prefers-color-scheme: dark) {
+      :root { --paper: #15251f; --ink: #f8f5ee; --muted: #b9c8c0;
+        --bronze: #d6ae7c; --line: #3e5149; --surface: #20342c; --soft: #1a2e26; }
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: 2rem; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.65 var(--sans); }
+    a { color: inherit; text-underline-offset: .23em; }
+    a:hover { text-decoration-thickness: 2px; }
+    a:focus-visible, summary:focus-visible { outline: 3px solid var(--bronze); outline-offset: 5px; }
+    img { max-width: 100%; height: auto; }
+    h1,h2,h3,p { margin: 0; }
+    .wrap { width: min(1120px, calc(100% - 64px)); margin-inline: auto; }
+    .skip { position: absolute; left: 1rem; top: -6rem; padding: .6rem 1rem; background: var(--surface); z-index: 10; }
+    .skip:focus { top: 1rem; }
+    header { border-bottom: 1px solid var(--line); }
+    .nav { min-height: 88px; display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+    .brand { display: inline-flex; align-items: center; flex-shrink: 0; }
+    .brand img { display: block; width: 230px; }
+    .nav-links { display: flex; align-items: center; gap: 26px; flex-wrap: wrap; }
+    .nav-links a { font-size: .86rem; font-weight: 600; text-decoration: none; }
+    .nav-links a:not(.repo):hover { text-decoration: underline; }
+    .repo { border: 1px solid var(--line); padding: 8px 14px; border-radius: 5px; }
+    .repo:hover { background: var(--soft); }
+    .hero { padding: 82px 0 76px; display: grid; grid-template-columns: 1.12fr .88fr; gap: 68px; align-items: center; }
+    .eyebrow { color: var(--bronze); font-size: .72rem; letter-spacing: .13em; text-transform: uppercase; font-weight: 700; margin-bottom: 20px; }
+    h1 { font: 400 clamp(2.8rem, 5.45vw, 5.15rem)/1.02 var(--serif); letter-spacing: -.065em; max-width: 11em; }
+    h1 em { font-weight: 400; }
+    .lede { font-size: 1.07rem; max-width: 34rem; color: var(--muted); margin-top: 24px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 30px; }
+    .button { display: inline-flex; align-items: center; justify-content: center; gap: 12px; min-height: 46px; padding: 10px 18px; border: 1px solid var(--ink); border-radius: 5px; font-size: .9rem; font-weight: 650; text-decoration: none; }
+    .primary { color: var(--paper); background: var(--ink); }
+    .primary:hover { opacity: .88; }
+    .secondary:hover { background: var(--soft); }
+    .stage { margin: 19px 0 0; color: var(--muted); font-size: .79rem; }
+    .stage strong { color: var(--ink); }
+    .council { background: var(--forest); color: var(--ivory); padding: 29px; border-radius: 8px; position: relative; }
+    .council::before { content: ''; position: absolute; inset: 9px; border: 1px solid var(--panel-line); border-radius: 4px; pointer-events: none; }
+    .council-head { display:flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 22px; }
+    .council-head h2 { font: 400 1.55rem/1.2 var(--serif); }
+    .council-head span { color: #d9ba91; font: .7rem var(--mono); white-space: nowrap; }
+    .question, .synthesis { border: 1px solid var(--panel-line); padding: 12px; text-align: center; border-radius: 3px; font-size: .83rem; }
+    .question { font-weight: 600; }
+    .stem { width: 1px; height: 18px; background: #9daf9d; margin: auto; }
+    .agents { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; }
+    .agent { border: 1px solid var(--panel-line); border-top: 2px solid #d9ba91; padding: 12px 5px 10px; text-align: center; border-radius: 3px; }
+    .agent b { font: 400 1.4rem/1 var(--serif); display: block; margin-bottom: 7px; }
+    .agent span { display: block; color: #e0e7df; font: .72rem/1.35 var(--sans); }
+    .barrier { display: flex; align-items: center; gap: 10px; font-size: .69rem; color: #e1c49d; font-weight: 600; }
+    .barrier::before,.barrier::after { content: ''; flex:1; border-top: 1px dashed #a99270; }
+    .reviews { padding: 12px; background: #2a4840; border-radius: 3px; text-align: center; }
+    .reviews strong { display: block; font-size:.87rem; font-weight: 650; }
+    .reviews span { color: #d7e1d9; font-size: .73rem; }
+    .synthesis { background: var(--ivory); color: var(--forest); border: 0; }
+    .synthesis b { display: block; font: 400 1.24rem var(--serif); padding-bottom: 3px; }
+    .synthesis span { font-size: .73rem; }
+    .council-note { text-align:center; margin-top: 15px; font: .68rem/1.5 var(--sans); color: #ccd9d0; }
+    .principles { border-block: 1px solid var(--line); display:grid; grid-template-columns: repeat(3,1fr); padding: 22px 0; }
+    .principle { padding: 0 26px; border-right: 1px solid var(--line); }
+    .principle:first-child { padding-left: 0; } .principle:last-child { border: 0; padding-right: 0; }
+    .principle b { display: block; font: 400 1.5rem/1.25 var(--serif); }
+    .principle p { font-size: .85rem; color: var(--muted); margin-top: 5px; }
+    section.content { padding: 78px 0; border-bottom: 1px solid var(--line); }
+    .section-heading { display: grid; grid-template-columns: 1fr 1fr; gap: 30px; align-items: end; margin-bottom: 36px; }
+    .section-heading h2, .status h2, .quick h2 { font: 400 clamp(2.2rem,4vw,3.45rem)/1.08 var(--serif); letter-spacing: -.04em; }
+    .section-heading p { color: var(--muted); max-width: 32rem; font-size: .97rem; }
+    .steps { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); border-block: 1px solid var(--line); }
+    .step { padding: 25px 22px 25px 0; }
+    .step:not(:first-child) { padding-left: 22px; border-left: 1px solid var(--line); }
+    .step-num { font: .8rem var(--mono); color:var(--bronze); display:block; margin-bottom: 18px; }
+    .step h3 { font: 400 1.4rem/1.2 var(--serif); margin-bottom: 10px; }
+    .step p { font-size:.89rem; color:var(--muted); }
+    .status { display: grid; grid-template-columns: .8fr 1.2fr; gap: 64px; }
+    .status-intro p { margin-top: 16px; color:var(--muted); }
+    .status-grid { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+    .status-card { border:1px solid var(--line); padding:23px; border-radius:5px; background:var(--surface); }
+    .status-card h3 { font-size:.9rem; margin-bottom:12px; }
+    .status-card ul { margin: 0; padding-left: 1.15em; color: var(--muted); font-size: .87rem; }
+    .status-card li+li { margin-top:8px; }
+    .note { grid-column: 1/-1; border-left: 3px solid var(--bronze); padding: 9px 14px; background:var(--soft); font-size:.85rem; color:var(--muted); }
+    .note strong { color:var(--ink); }
+    .quick { display:grid; grid-template-columns: .8fr 1.2fr; gap:64px; align-items:center; }
+    .quick p { margin-top: 16px; color:var(--muted); }
+    .quick .actions { margin-top: 22px; }
+    .terminal { border-radius:6px; background:#182b23; color:#f8f5ee; overflow:hidden; border:1px solid #3d5549; }
+    .terminal-top { display:flex; align-items:center; gap:7px; padding:10px 16px; border-bottom:1px solid #43584e; font: .72rem var(--mono); color:#cbd8d0; }
+    .terminal-top span { width:8px; height:8px; border-radius:50%; background:#9cad9d; }
+    .terminal-top b { margin-left:7px; font-weight:400; }
+    pre { margin:0; padding:22px 17px; font: .85rem/1.8 var(--mono); overflow:auto; tab-size:2; }
+    code { font-family:var(--mono); }
+    .terminal .comment { color:#a9bcae; }
+    .resources { padding: 32px 0; display:flex; gap: 24px; align-items: center; justify-content:space-between; flex-wrap: wrap; }
+    .resources a { font-size:.87rem; font-weight:600; }
+    footer { border-top:1px solid var(--line); padding:28px 0; color:var(--muted); font-size:.78rem; }
+    .footer { display:flex; align-items:center; justify-content:space-between; gap:24px; }
+    .footer img { width:180px; display:block; }
+    .footer p { max-width: 560px; }
+    @media(max-width: 930px) {
+      .hero { gap:32px; padding:60px 0; }
+      .nav-links { gap:15px; }
+      .brand img { width:205px; }
+      .status,.quick { gap:32px; }
+      .step { padding-right:14px; }
+      .step:not(:first-child) { padding-left:14px; }
+    }
+    @media(max-width: 720px) {
+      .wrap { width:calc(100% - 36px); }
+      .nav { min-height:0; padding:12px 0 16px; flex-wrap:wrap; gap:10px; }
+      .brand img { width:205px; }
+      .nav-links { width:100%; gap:16px; justify-content:space-between; }
+      .nav-links a { font-size:.78rem; }
+      .repo { padding:6px 10px; }
+      .hero { grid-template-columns:1fr; padding:48px 0; gap:36px; }
+      h1 { font-size:clamp(2.8rem,8.25vw,4.15rem); }
+      .council { max-width:550px; }
+      .principles { grid-template-columns:1fr; gap:16px; }
+      .principle,.principle:first-child,.principle:last-child { padding:0; border:0; }
+      .principle+.principle { padding-top:16px; border-top:1px solid var(--line); }
+      section.content { padding:48px 0; }
+      .section-heading,.status,.quick { grid-template-columns:1fr; gap:20px; }
+      .section-heading { margin-bottom:24px; }
+      .steps { grid-template-columns:1fr 1fr; }
+      .step,.step:not(:first-child) { padding:18px 15px; }
+      .step:nth-child(odd) { padding-left:0; border-left:0; }
+      .step:nth-child(n+3) { border-top:1px solid var(--line); }
+      .status-grid { gap:10px; }
+      .status-card { padding:16px; }
+      .footer { flex-direction:column; align-items:flex-start; gap:12px; }
+    }
+    @media(max-width:370px) { .status-grid,.steps { grid-template-columns:1fr; } .step:not(:first-child) { border-left:0; border-top:1px solid var(--line); padding-left:0; } .council{padding:23px;} }
+    @media(prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } }
   </style>
 </head>
 <body>
-<main>
-  <h1>
-    <picture>
-      <source srcset="brand/logo/logo-horizontal-dark.svg" media="(prefers-color-scheme: dark)">
-      <img src="brand/logo/logo-horizontal-light.svg" alt="Open Colloquium" width="544" height="120">
-    </picture>
-  </h1>
-  <p class="lead">A local-first research coordinator for independent AI investigations, blind peer review, and evidence-driven decisions. The human stays the director.</p>
-  <p><a href="https://github.com/richizo/open-colloquium">Source on GitHub</a></p>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="./" aria-label="Open Colloquium home">
+      <picture>
+        <source srcset="brand/logo/logo-horizontal-dark.svg" media="(prefers-color-scheme: dark)">
+        <img src="brand/logo/logo-horizontal-light.svg" alt="Open Colloquium" width="544" height="120">
+      </picture>
+    </a>
+    <nav class="nav-links" aria-label="Main navigation">
+      <a href="#protocol">Protocol</a>
+      <a href="#status">Status</a>
+      <a href="#quick-start">Quick start</a>
+      <a class="repo" href="https://github.com/richizo/open-colloquium">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+<main id="main" class="wrap">
+  <section class="hero" aria-labelledby="hero-title">
+    <div>
+      <p class="eyebrow">A local-first AI research coordinator</p>
+      <h1 id="hero-title">Independent inquiry.<br><em>Collective intelligence.</em></h1>
+      <p class="lede">Bring Codex, Claude Code and Google Antigravity into a structured research process: independent investigations, blind peer review and an evidence-driven synthesis. You remain the director.</p>
+      <div class="actions">
+        <a class="button primary" href="#quick-start">Get started <span aria-hidden="true">↓</span></a>
+        <a class="button secondary" href="https://github.com/richizo/open-colloquium">View source <span aria-hidden="true">↗</span></a>
+      </div>
+      <p class="stage"><strong>v0.1.0</strong> · Early prototype · Manual agent workflow</p>
+    </div>
+    <div class="council" aria-labelledby="council-title">
+      <div class="council-head"><h2 id="council-title">The research council</h2><span>3 AGENTS</span></div>
+      <div class="question">Human research question</div>
+      <div class="stem" aria-hidden="true"></div>
+      <div class="agents">
+        <div class="agent"><b>A</b><span>Independent<br>draft</span></div>
+        <div class="agent"><b>B</b><span>Independent<br>draft</span></div>
+        <div class="agent"><b>C</b><span>Independent<br>draft</span></div>
+      </div>
+      <div class="stem" aria-hidden="true"></div>
+      <div class="barrier">All drafts submitted</div>
+      <div class="stem" aria-hidden="true"></div>
+      <div class="reviews"><strong>Blind cross-review</strong><span>3 agents · 2 reviews each · 6 reviews</span></div>
+      <div class="stem" aria-hidden="true"></div>
+      <div class="barrier">All reviews submitted</div>
+      <div class="stem" aria-hidden="true"></div>
+      <div class="synthesis"><b>Synthesis packet</b><span>Evidence · Dissent · Next steps</span></div>
+      <p class="council-note">Protocol illustration; model identities are omitted from review packets.</p>
+    </div>
+  </section>
 
-  <h2>Protocol</h2>
-  <ol>
-    <li><strong>Independent investigation.</strong> Three agents answer the same question without seeing each other.</li>
-    <li><strong>Submission barrier.</strong> Nothing is shared until every first draft is in.</li>
-    <li><strong>Blind review.</strong> Each agent reviews the other two drafts under random aliases. Prompts and reports are passed by hand today.</li>
-    <li><strong>Synthesis.</strong> A packet gathers the anonymous drafts and reviews, with instructions to preserve dissent and open questions.</li>
-  </ol>
+  <div class="principles" aria-label="Research principles">
+    <div class="principle"><b>Think independently.</b><p>Freeze first drafts before sharing them.</p></div>
+    <div class="principle"><b>Challenge anonymously.</b><p>Random aliases, not provider reputations.</p></div>
+    <div class="principle"><b>Follow the evidence.</b><p>Preserve disagreement and uncertainty.</p></div>
+  </div>
 
-  <h2>Status</h2>
-  <p>Early prototype. The Rust CLI handles project creation, write-once drafts, both barriers and packet generation. Agent execution, artifact exchange, revisions and Herdr automation are planned, not implemented.</p>
-  <p>Blind review is logical, not an operating-system boundary, and cannot stop a draft from identifying its own author.</p>
+  <section class="content" id="protocol" aria-labelledby="protocol-title">
+    <div class="section-heading">
+      <h2 id="protocol-title">A disciplined process<br>for better questions.</h2>
+      <p>The coordinator enforces two submission barriers so that every initial report is independent and every peer has the opportunity to challenge the evidence.</p>
+    </div>
+    <div class="steps">
+      <article class="step"><span class="step-num">01 / Investigate</span><h3>Independent drafts</h3><p>Each agent receives the same research question. Its first submission is immutable and hidden from the other agents until the barrier is complete.</p></article>
+      <article class="step"><span class="step-num">02 / Release</span><h3>Blind packets</h3><p>Only after all three reports arrive does the coordinator create review packets with opaque aliases, excluding the reviewer's own draft.</p></article>
+      <article class="step"><span class="step-num">03 / Challenge</span><h3>Cross-review</h3><p>Each agent critiques the other two reports, looking for weak assumptions, missing evidence and counterarguments. Review transfer is manual today.</p></article>
+      <article class="step"><span class="step-num">04 / Synthesize</span><h3>Evidence, not votes</h3><p>After six reviews, a synthesis packet gathers the anonymous reports and critiques, with instructions to preserve dissent and open questions.</p></article>
+    </div>
+  </section>
 
-  <h2>Try it</h2>
-  <pre><code>git clone https://github.com/richizo/open-colloquium
+  <section class="content status" id="status" aria-labelledby="status-title">
+    <div class="status-intro">
+      <p class="eyebrow">Project status</p>
+      <h2 id="status-title">Built in Rust.<br>Designed for the terminal.</h2>
+      <p>SQLite persists protocol state locally. The target architecture keeps orchestration separate from model execution, with Herdr as the planned terminal workspace.</p>
+      <div class="actions"><a class="button secondary" href="https://github.com/richizo/open-colloquium/blob/main/docs/ARCHITECTURE.md">Architecture ↗</a></div>
+    </div>
+    <div class="status-grid">
+      <article class="status-card"><h3>Available in the prototype</h3><ul><li>Local project creation and persistence</li><li>Write-once drafts and submission barriers</li><li>Blind review and synthesis packets</li></ul></article>
+      <article class="status-card"><h3>Planned milestones</h3><ul><li>Agent execution and Herdr integration</li><li>Controlled document and evidence exchange</li><li>Rebuttal, revision and workspace isolation</li></ul></article>
+      <p class="note"><strong>Research integrity:</strong> blind review is a logical protocol, not an operating-system security boundary. Report style or self-identifying content can still reveal an author.</p>
+    </div>
+  </section>
+
+  <section class="content quick" id="quick-start" aria-labelledby="start-title">
+    <div>
+      <h2 id="start-title">Start a conversation.</h2>
+      <p>Use a stable Rust toolchain and a private working directory. Run the coordinator locally and pass prompts and reports to your agents by hand.</p>
+      <div class="actions"><a class="button primary" href="https://github.com/richizo/open-colloquium#quick-start">Full quick start ↗</a></div>
+    </div>
+    <div class="terminal" aria-label="Terminal quick start">
+      <div class="terminal-top"><span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span><b>Terminal</b></div>
+      <pre><code>git clone https://github.com/richizo/open-colloquium
 cd open-colloquium
+cargo test
 cargo run -- init 'What should we investigate?'</code></pre>
-  <p>The <a href="https://github.com/richizo/open-colloquium#quick-start">quick start</a> walks through a full round.</p>
-
-  <h2>Fine print</h2>
-  <p>No open source license has been chosen yet. No affiliation with Herdr or any model provider is implied.</p>
+    </div>
+  </section>
+  <nav class="resources" aria-label="Project resources">
+    <a href="https://github.com/richizo/open-colloquium/blob/main/PROJECT.md">Project specification ↗</a>
+    <a href="https://github.com/richizo/open-colloquium/blob/main/docs/SECURITY.md">Security model ↗</a>
+    <a href="https://github.com/richizo/open-colloquium/blob/main/docs/HERDR.md">Herdr integration ↗</a>
+    <a href="https://github.com/richizo/open-colloquium/issues">Issues &amp; feedback ↗</a>
+  </nav>
 </main>
+<footer>
+  <div class="wrap footer">
+    <picture><source srcset="brand/logo/logo-horizontal-dark.svg" media="(prefers-color-scheme: dark)"><img src="brand/logo/logo-horizontal-light.svg" alt="Open Colloquium" width="544" height="120"></picture>
+    <p>No open-source license has been chosen yet. No affiliation with Herdr or any model provider is implied.</p>
+  </div>
+</footer>
 </body>
 </html>
