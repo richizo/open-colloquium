@@ -41,12 +41,13 @@ If the kernel cannot enforce all of the following, real providers do not run.
   scratch directory for the job and `/dev/null`. It can execute only its binary or
   package and the dynamic loader. The database, artifacts and other CLIs' homes
   are not listed, so their contents are unreadable. A database inside a listed
-  path or next to the private homes is refused.
+  path or next to the private homes is refused, and a private home that holds a
+  SQLite database is not emptied unless a CLI started by this program left it.
 - **File names and times.** Landlock does not hide metadata. Artifact names depend
   on a secret in the database, so a reviewer cannot find a draft's file, and its
   time, from the draft's text. Before each job the times of all private homes,
   their lock files and logins are renewed, so they do not show which CLI worked
-  when.
+  when. A project whose files cannot be renamed can be read but not run.
 - **Network (Landlock and seccomp).** It can connect to one TCP port, that of the
   job's proxy, and cannot listen. Other sockets are denied, except connected local
   stream pairs.
@@ -87,8 +88,11 @@ A hijacked CLI, for example through a prompt injection in a web page or a draft:
 - can run other code through the dynamic loader or a memory file. That code stays
   confined.
 - can see metadata of any path that you can reach and that it can name, such as
-  existence, size and times. A file of yours with a guessable name, for example a
-  saved draft named after an agent, can reveal an author by its size.
+  existence, size and times. A saved draft or packet with a guessable name can
+  reveal an author by its size, so delete such files before `run`.
+- can see when each CLI's binary and package files were last read. These access
+  times are not renewed and may show which CLI ran, though most systems update
+  them at most once a day.
 - can see which processes exist, with their command lines, and which files change
   in a directory that it can name. During a run, do not run `submit`, `review`,
   `review-packet` or `verify`, or any command with a secret in its arguments.

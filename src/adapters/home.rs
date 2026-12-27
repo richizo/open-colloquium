@@ -8,10 +8,10 @@
 //! and the home stays locked while that group exists.
 
 #[cfg(target_os = "linux")]
-use super::tree::{empty, group_exists, touch};
+use super::tree::{empty, find_database, group_exists, touch};
 use std::{
     fs::{self, File, TryLockError},
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     sync::Arc,
     thread,
@@ -20,6 +20,8 @@ use std::{
 
 const PROGRAM: &str = "open-colloquium";
 const POLL: Duration = Duration::from_millis(20);
+/// Recorded while a home is emptied after its CLI is gone. No group has this number.
+const NO_GROUP: i32 = 0;
 /// How long killed processes may take to disappear.
 const EXIT_PATIENCE: Duration = Duration::from_secs(2);
 
@@ -70,6 +72,8 @@ impl PrivateHome {
                 Err(_) => return Err(format!("the private home {shown} cannot be locked")),
             }
         }
+        // Without a record, no CLI has been here since the home was last emptied.
+        let used = recorded_group(&lock).is_some();
         while let Some(group) = recorded_group(&lock) {
             if !group_exists(group) {
                 break;
@@ -80,6 +84,17 @@ impl PrivateHome {
             thread::sleep(POLL);
         }
         check_directory(path)?;
+        if !used {
+            let database = find_database(path)
+                .map_err(|_| format!("the private home {shown} could not be checked"))?;
+            if let Some(database) = database {
+                return Err(format!(
+                    "the private home {shown} holds a SQLite database, {}, which would be \
+                     deleted. Move it to another directory, or delete it if a CLI created it",
+                    database.display()
+                ));
+            }
+        }
         let home = Self {
             path: path.to_path_buf(),
             login_file,
@@ -121,9 +136,15 @@ impl PrivateHome {
             }
             thread::sleep(POLL);
         }
-        // Otherwise an unrelated process that gets this number later would block the home.
-        self.lock.set_len(0)?;
-        empty(&self.path, Some(self.login_file))
+        if recorded_group(&self.lock).is_some() {
+            // An unrelated process that gets the old number later must not block the home, but
+            // the record must say until the end that a CLI left files here.
+            let mut lock = &*self.lock;
+            lock.rewind()?;
+            lock.write_all(&NO_GROUP.to_ne_bytes())?;
+        }
+        empty(&self.path, Some(self.login_file))?;
+        self.lock.set_len(0)
     }
 }
 
@@ -167,6 +188,11 @@ fn check_directory(path: &Path) -> Result<(), String> {
 /// No child ever runs here, so there is nothing to clean.
 #[cfg(not(target_os = "linux"))]
 fn empty(_: &Path, _: Keep) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn find_database(_: &Path) -> io::Result<Option<PathBuf>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

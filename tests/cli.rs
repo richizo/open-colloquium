@@ -562,3 +562,27 @@ fn refused_hosts_are_recorded_and_reported() {
         assert_eq!(ends[1]["egress"]["refused"], serde_json::json!([]));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_homes_behind_a_link_are_protected_before_they_exist() {
+    let lab = support::Lab::new();
+    let config = lab.root.join("config");
+    fs::remove_dir_all(&config).unwrap();
+    std::os::unix::fs::symlink("real-config", &config).unwrap();
+    // Where the homes will be is unknown, so nothing is allowed.
+    let (success, _, stderr) = lab_run(&lab, &["init", "What?"]);
+    assert!(!success && stderr.contains("broken link"), "{stderr}");
+
+    support::private_dir(&lab.root.join("real-config"));
+    for config in ["config", "real-config"] {
+        let db = lab
+            .root
+            .join(config)
+            .join("open-colloquium/claude/state.sqlite");
+        let (success, _, stderr) = lab_run(&lab, &["--db", db.to_str().unwrap(), "init", "Q"]);
+        assert!(!success && stderr.contains("agents can"), "{stderr}");
+    }
+    let (success, _, stderr) = lab_run(&lab, &["init", "What?"]);
+    assert!(success, "{stderr}");
+}

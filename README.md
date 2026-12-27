@@ -25,6 +25,9 @@ because it needs to listen on a local port, which the sandbox denies
 ([#4](https://github.com/richizo/open-colloquium/issues/4)).
 
 Databases created before the event log are not supported; use a new `--db` path.
+Later ones are upgraded when opened: their artifact files get new names. This is
+one-way, because earlier versions do not find the renamed files. Back up the
+database and its `artifacts` directory together first if you may need to go back.
 
 ## Architecture overview
 
@@ -104,7 +107,8 @@ CODEX_HOME=~/.config/open-colloquium/codex command codex login
 
 `command` bypasses shell aliases, which could add flags. If `XDG_CONFIG_HOME` is
 set, use it instead of `~/.config`. Keep nothing else in these directories:
-`doctor` and `run` delete everything there except the login file.
+`doctor` and `run` delete everything there except the login file. They refuse a
+home that holds a SQLite database, unless a CLI that they started left it there.
 
 ### Check the setup
 
@@ -138,12 +142,13 @@ session, save its answer and continue:
 ```sh
 mkdir -p runs
 cargo run -q -- prompt "$PROJECT" > runs/question.md
-cargo run -q -- submit "$PROJECT" antigravity runs/antigravity-draft.md
-rm runs/antigravity-draft.md   # its name and size would tell a reviewer the author
+cargo run -q -- submit "$PROJECT" antigravity runs/answer.md
+rm runs/answer.md   # its size would tell a reviewer the author
 cargo run -q -- run "$PROJECT" --confirm-model-calls   # Claude and Codex reviews
-cargo run -q -- review-packet "$PROJECT" antigravity > runs/review-antigravity.md
+cargo run -q -- review-packet "$PROJECT" antigravity > runs/packet.md
 # Once for each of the two aliases in the packet:
-cargo run -q -- review "$PROJECT" antigravity '<alias>' runs/review.md
+cargo run -q -- review "$PROJECT" antigravity '<alias>' runs/answer.md
+rm runs/packet.md runs/answer.md   # before any other run
 cargo run -q -- synthesis-packet "$PROJECT" > runs/synthesis.md
 ```
 
@@ -178,18 +183,20 @@ cargo run -- init 'What should we investigate?'
 PROJECT='<project UUID>'
 cargo run -- prompt "$PROJECT" > runs/question.md
 # Deliver runs/question.md independently to each agent and save its response.
-cargo run -- submit "$PROJECT" claude runs/claude-draft.md
-cargo run -- submit "$PROJECT" codex runs/codex-draft.md
-cargo run -- submit "$PROJECT" antigravity runs/antigravity-draft.md
-cargo run -- review-packet "$PROJECT" claude > runs/review-claude.md
-cargo run -- review-packet "$PROJECT" codex > runs/review-codex.md
-cargo run -- review-packet "$PROJECT" antigravity > runs/review-antigravity.md
-# Import six reviews: each reviewer evaluates the other two aliases.
-cargo run -- review "$PROJECT" claude '<alias>' runs/review.md
+# Repeat for codex and antigravity, one at a time, with the same file name:
+cargo run -- submit "$PROJECT" claude runs/answer.md
+rm runs/answer.md
+# Then for each reviewer. Import six reviews: each evaluates the other two aliases.
+cargo run -- review-packet "$PROJECT" claude > runs/packet.md
+cargo run -- review "$PROJECT" claude '<alias>' runs/answer.md
+rm runs/packet.md runs/answer.md
 cargo run -- status "$PROJECT"
 # After all six reviews are submitted:
 cargo run -- synthesis-packet "$PROJECT" > runs/synthesis.md
 ```
+
+Delete these files as shown, above all before `run`: agents can see the size of any
+file whose name they guess, and the size of a draft or packet tells who wrote what.
 
 Here the coordinator cannot check that the drafts are independent: that depends on
 how you run the agents. Keep the coordinator database and source drafts

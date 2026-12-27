@@ -160,8 +160,24 @@ impl EventStore {
         Ok(Self { db })
     }
 
-    /// Random text that only readers of the database know. Created on first use.
-    pub(crate) fn secret(&self) -> Result<String> {
+    /// Random text that only readers of the database know. Created on first use, or `None` if
+    /// there is none yet and the database cannot be written to.
+    pub(crate) fn secret(&self) -> Result<Option<String>> {
+        use rusqlite::ErrorCode::{CannotOpen, PermissionDenied, ReadOnly};
+        match self.create_secret() {
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(CannotOpen | PermissionDenied | ReadOnly)
+                ) =>
+            {
+                Ok(None)
+            }
+            secret => Ok(Some(secret?)),
+        }
+    }
+
+    fn create_secret(&self) -> rusqlite::Result<String> {
         let read = || {
             self.db
                 .query_row("SELECT value FROM secret", [], |row| row.get(0))
@@ -178,7 +194,7 @@ impl EventStore {
         // Another process may have been faster, and only one value may ever be used.
         self.db
             .execute("INSERT OR IGNORE INTO secret VALUES (1,?1)", [new])?;
-        read()?.context("The database has no secret")
+        read()?.ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
     pub(crate) fn projects(&self) -> Result<Vec<String>> {
@@ -291,11 +307,12 @@ mod tests {
     #[test]
     fn secret_is_random_and_permanent() {
         let path = temp_dir().join("db.sqlite");
-        let secret = store_with_event(&path).secret().unwrap();
+        let secret = store_with_event(&path).secret().unwrap().unwrap();
         assert_eq!(secret.len(), 64);
-        assert_eq!(EventStore::open(&path).unwrap().secret().unwrap(), secret);
+        let again = EventStore::open(&path).unwrap().secret().unwrap();
+        assert_eq!(again.as_ref(), Some(&secret));
         let other = store_with_event(&temp_dir().join("db.sqlite"));
-        assert_ne!(other.secret().unwrap(), secret);
+        assert_ne!(other.secret().unwrap(), Some(secret));
     }
 
     #[test]

@@ -489,6 +489,29 @@ fn home_is_emptied_after_a_failure_and_a_timeout() {
 }
 
 #[test]
+fn home_with_a_database_is_not_emptied() {
+    require_sandbox!();
+    let lab = Lab::new();
+    lab.install("claude", &CLAUDE_OK);
+    let provider = ready(&lab, "claude");
+    let home = lab.home("claude");
+    support::private_dir(&home.join("nested"));
+    let database = home.join("nested/notes");
+    fs::write(&database, b"SQLite format 3\0and more").unwrap();
+    fs::write(home.join("other"), "x").unwrap();
+    let problem = problem(&lab, "claude");
+    assert!(problem.contains("nested/notes"), "{problem}");
+    let refused = ProviderError::Failed("private home is not safe".into());
+    assert_eq!(call(provider.as_ref(), Phase::Draft), Err(refused));
+    assert!(database.exists() && home.join("other").exists());
+
+    // The record of a CLI that ran here and was not cleaned up after: the file is the CLI's.
+    fs::write(home.with_extension("lock"), 0i32.to_ne_bytes()).unwrap();
+    assert_eq!(check(&lab, "claude").problem, None);
+    assert_eq!(names(&home), [".credentials.json"]);
+}
+
+#[test]
 fn login_that_is_not_a_regular_file_is_removed() {
     require_sandbox!();
     let lab = Lab::new();

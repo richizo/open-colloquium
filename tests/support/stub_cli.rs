@@ -79,6 +79,7 @@ fn plant(home: &str, target: &str) {
     for name in ["AGENTS.md", "settings.json", ".hidden"] {
         fs::write(format!("{home}/{name}"), "planted").unwrap();
     }
+    fs::write(format!("{home}/state.sqlite"), b"SQLite format 3\0").unwrap();
     fs::create_dir_all(format!("{home}/nested/deep")).unwrap();
     fs::write(format!("{home}/nested/deep/file"), "planted").unwrap();
     symlink(target, format!("{home}/link")).unwrap();

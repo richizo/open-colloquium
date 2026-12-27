@@ -286,10 +286,10 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 /// Refuses a database that an agent could read, or that emptying a private home would delete.
 /// Nothing is created.
 pub fn check_location(db: &Path) -> Result<()> {
-    let open: Vec<_> = open_to_agents()
-        .into_iter()
-        .map(|path| path.canonicalize().unwrap_or(path))
-        .collect();
+    // They may not exist yet, but a CLI could use them later.
+    let open = open_to_agents();
+    let open = open.iter().map(|path| resolve(path));
+    let open = open.collect::<Result<Vec<_>>>()?;
     for path in [db.to_path_buf(), artifacts_of(db)] {
         let real = resolve(&path)?;
         if let Some(open) = open.iter().find(|open| real.starts_with(open)) {
@@ -311,7 +311,8 @@ impl Coordinator {
         // Only this database's projects: another one in the same directory has its own secret.
         for project in store.projects()? {
             if check_project(&project).is_ok() {
-                artifacts.hide_names(&project)?;
+                // Without write access the files stay readable. `lock_run` insists.
+                let _ = artifacts.hide_names(&project);
             }
         }
         Ok(Self {
@@ -502,6 +503,7 @@ impl Coordinator {
             self.end_job(project, job, FailureReason::Interrupted, None)?;
         }
         ensure!(!self.state(project)?.cancelled, "Project is cancelled");
+        self.artifacts.hide_names(project)?;
         Ok(RunLock {
             project: project.to_owned(),
             _file: file,
@@ -930,6 +932,93 @@ mod tests {
         }
         review_all(&c, &p);
         Coordinator::open(&db).unwrap().verify(&p).unwrap();
+    }
+
+    /// Undoes the upgrade of the database, but not of the artifacts.
+    fn forget_secret(db: &Path) {
+        let old = rusqlite::Connection::open(db).unwrap();
+        old.execute_batch("DROP TABLE secret").unwrap();
+    }
+
+    fn first_draft(c: &Coordinator, project: &str) -> crate::protocol::ArtifactRef {
+        c.state(project).unwrap().drafts["claude"].artifact.clone()
+    }
+
+    #[test]
+    fn restored_database_finds_its_artifacts() {
+        let (c, db) = coordinator();
+        let p = drafted(&c);
+        drop(c);
+        let directory = artifacts_of(&db).join(&p);
+        let listed = || -> std::collections::BTreeSet<_> {
+            let entries = std::fs::read_dir(&directory).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+        let before = listed();
+        forget_secret(&db);
+        let c = Coordinator::open(&db).unwrap();
+        c.verify(&p).unwrap();
+        assert_eq!(listed(), before);
+        review_all(&c, &p);
+        c.verify(&p).unwrap();
+        for name in before {
+            std::fs::write(directory.join(name), "tampered").unwrap();
+        }
+        assert!(c.verify(&p).is_err());
+    }
+
+    #[test]
+    fn tampered_old_file_does_not_replace_a_valid_one() {
+        let (c, db) = coordinator();
+        let p = drafted(&c);
+        let old = artifacts_of(&db).join(&p).join(first_draft(&c, &p).hash);
+        std::fs::write(&old, "tampered").unwrap();
+        let c = Coordinator::open(&db).unwrap();
+        c.verify(&p).unwrap();
+        // Its name would still tell a reviewer when the draft was stored.
+        assert!(c.lock_run(&p).is_err());
+        std::fs::remove_file(old).unwrap();
+        c.lock_run(&p).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_directories_do_not_block_reading() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let (c, db) = coordinator();
+        let (p, q) = (drafted(&c), drafted(&c));
+        let directory = artifacts_of(&db).join(&p);
+        for draft in c.state(&p).unwrap().drafts.values() {
+            let body = c.artifacts.get(&p, &draft.artifact).unwrap();
+            std::fs::write(directory.join(&draft.artifact.hash), body).unwrap();
+        }
+        drop(c);
+
+        mode(&directory, 0o500);
+        let read_only_project = Coordinator::open(&db).and_then(|c| {
+            c.verify(&p)?;
+            c.verify(&q)?;
+            // The old names would be visible to reviewers.
+            assert!(c.lock_run(&p).is_err());
+            c.lock_run(&q).map(drop)
+        });
+        mode(&directory, 0o700);
+        read_only_project.unwrap();
+
+        forget_secret(&db);
+        let parent = db.parent().unwrap();
+        mode(parent, 0o500);
+        let read_only_database = Coordinator::open(&db).and_then(|c| {
+            assert_eq!(c.counts(&p)?, (3, 0));
+            c.verify(&p)?;
+            c.verify(&q)
+        });
+        mode(parent, 0o700);
+        read_only_database.unwrap();
+        Coordinator::open(&db).unwrap().lock_run(&p).unwrap();
     }
 
     #[test]

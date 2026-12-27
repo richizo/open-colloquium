@@ -1,7 +1,8 @@
 //! The agent CLIs: how each one is found, checked, confined and called.
 //!
 //! Each CLI has a private home that it can write to, so nothing in it is trusted: this program
-//! never opens a file inside it, and keeps only the login file between uses.
+//! keeps only the login file between uses and never uses the content of a file inside it, except
+//! to refuse a home in which the owner put a database.
 
 use super::{
     home::{in_config, PrivateHome},
@@ -345,7 +346,9 @@ pub fn private_home(agent: &str) -> Option<PathBuf> {
 /// homes. The owner's data must not be there.
 pub fn open_to_agents() -> Vec<PathBuf> {
     let env_path = env::var_os("PATH").unwrap_or_default();
+    // As in `CliSpec::sandbox`, which leaves out what does not exist, such as a broken link.
     let mut open: Vec<_> = READ.iter().map(PathBuf::from).collect();
+    open.retain(|path| path.exists());
     for spec in &SPECS {
         let Some(home) = private_home(spec.agent) else {
             continue;

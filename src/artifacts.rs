@@ -10,8 +10,8 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{ErrorKind, Read, Write},
-    path::PathBuf,
+    io::{self, ErrorKind, Read, Write},
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -19,7 +19,7 @@ pub const MAX_ARTIFACT_BYTES: usize = 1_048_576;
 
 pub struct ArtifactStore {
     root: PathBuf,
-    secret: String,
+    secret: Option<String>,
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -34,38 +34,84 @@ fn is_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_ARTIFACT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl ArtifactStore {
-    /// `secret` must be the same for all uses of the same files.
-    pub fn new(root: PathBuf, secret: String) -> Self {
+    /// `secret` must be the same for all uses of the same files. Without one, new files are
+    /// named after their hash, as in earlier versions.
+    pub fn new(root: PathBuf, secret: Option<String>) -> Self {
         Self { root, secret }
     }
 
     fn file_name(&self, hash: &str) -> String {
-        hash_of(format!("{}:{hash}", self.secret).as_bytes()) + ".artifact"
+        match &self.secret {
+            Some(secret) => hash_of(format!("{secret}:{hash}").as_bytes()) + ".artifact",
+            None => hash.to_owned(),
+        }
     }
 
-    /// Renames files that an earlier version named after their hash.
+    /// Renames files that an earlier version named after their hash. Fails if any is left.
     pub fn hide_names(&self, project: &str) -> Result<()> {
         let directory = self.directory(project)?;
         let entries = match fs::read_dir(&directory) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             entries => entries?,
         };
+        let mut outcome = Ok(());
         for entry in entries {
             let entry = entry?;
             let Some(hash) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if !is_hash(&hash) {
-                continue;
-            }
-            match fs::rename(entry.path(), directory.join(self.file_name(&hash))) {
-                // Another process was faster.
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                result => result?,
+            if is_hash(&hash) {
+                if let Err(error) = self.hide_name(&directory, &hash) {
+                    outcome = Err(error);
+                }
             }
         }
-        Ok(())
+        outcome
+    }
+
+    fn hide_name(&self, directory: &Path, hash: &str) -> Result<()> {
+        let old = directory.join(hash);
+        let shown = old.display();
+        ensure!(
+            self.secret.is_some(),
+            "Agents could date {shown} by its name, and the database cannot be changed to hide it"
+        );
+        let new = directory.join(self.file_name(hash));
+        // It must not replace a valid file.
+        ensure!(
+            !new.exists() || read_bounded(&old).is_ok_and(|bytes| hash_of(&bytes) == hash),
+            "{shown} was changed and a valid copy exists; move it to another directory"
+        );
+        match fs::rename(&old, new) {
+            // Another process was faster.
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            result => result.with_context(|| {
+                format!("Agents could date {shown} by its name, and it cannot be renamed")
+            }),
+        }
+    }
+
+    /// Finds an artifact by its content. Its name depends on another secret if the database was
+    /// replaced by a copy from before the secret was created.
+    fn search(directory: &Path, artifact: &ArtifactRef) -> Option<Vec<u8>> {
+        let entries = fs::read_dir(directory).ok()?;
+        entries.filter_map(Result::ok).find_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() || metadata.len() != artifact.size {
+                return None;
+            }
+            let bytes = read_bounded(&entry.path()).ok()?;
+            (hash_of(&bytes) == artifact.hash).then_some(bytes)
+        })
     }
 
     // The project ID becomes a path component, so only canonical UUIDs are accepted.
@@ -101,11 +147,13 @@ impl ArtifactStore {
     pub fn get(&self, project: &str, artifact: &ArtifactRef) -> Result<String> {
         let directory = self.directory(project)?;
         ensure!(is_hash(&artifact.hash), "Invalid artifact hash");
-        let mut bytes = Vec::new();
-        fs::File::open(directory.join(self.file_name(&artifact.hash)))
-            .with_context(|| format!("Missing artifact {}", artifact.hash))?
-            .take(MAX_ARTIFACT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        let missing = || format!("Missing artifact {}", artifact.hash);
+        let bytes = match read_bounded(&directory.join(self.file_name(&artifact.hash))) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                Self::search(&directory, artifact).with_context(missing)?
+            }
+            bytes => bytes.with_context(missing)?,
+        };
         ensure!(
             hash_of(&bytes) == artifact.hash,
             "Artifact {} does not match its hash",
@@ -133,7 +181,7 @@ mod tests {
     fn store() -> (ArtifactStore, PathBuf, String) {
         let root = temp_dir();
         (
-            ArtifactStore::new(root.clone(), "secret".into()),
+            ArtifactStore::new(root.clone(), Some("secret".into())),
             root,
             Uuid::new_v4().to_string(),
         )
@@ -165,7 +213,7 @@ mod tests {
             entry.file_name().into_string().unwrap()
         };
         let other = temp_dir();
-        let second = ArtifactStore::new(other.clone(), "another".into());
+        let second = ArtifactStore::new(other.clone(), Some("another".into()));
         second.put(&project, "body").unwrap();
         let (a, b) = (name(&root.join(&project)), name(&other.join(&project)));
         assert_ne!(a, b);

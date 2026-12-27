@@ -7,7 +7,7 @@ use super::home::Keep;
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 /// A tree that takes longer is refused, so a hostile one cannot stop the program for good.
 const PATIENCE: Duration = Duration::from_secs(60);
+const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 const DIRECTORY: libc::c_int = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
@@ -159,6 +160,41 @@ fn is_directory_left(dir: &File, name: &CStr) -> io::Result<bool> {
         Err(error) if error.raw_os_error() == Some(libc::EISDIR) => Ok(true),
         Err(error) => Err(error),
     }
+}
+
+/// The first SQLite database in `path`, recognized by its header. Fails if anything cannot be
+/// checked. For use while no child can change the tree.
+pub fn find_database(path: &Path) -> io::Result<Option<PathBuf>> {
+    // Also makes a directory with mode 0 readable.
+    open_with_parent(path)?;
+    let started = Instant::now();
+    let mut directories = vec![path.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            if started.elapsed() >= PATIENCE {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() && is_database(&entry.path())? {
+                return Ok(Some(entry.path()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn is_database(path: &Path) -> io::Result<bool> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let mut header = Vec::new();
+    file.take(SQLITE_HEADER.len() as u64)
+        .read_to_end(&mut header)?;
+    Ok(header == SQLITE_HEADER)
 }
 
 /// Sets all times of `path` to now, without following a link.
