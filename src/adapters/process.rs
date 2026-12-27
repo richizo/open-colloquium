@@ -9,6 +9,8 @@ pub struct Spawn {
     pub stdin: String,
     /// Existing directory used as working directory and `TMPDIR`. Always writable.
     pub scratch: PathBuf,
+    /// Set after the inherited variables, so it can replace `HOME`. The proxy variables win.
+    pub env: Vec<(String, String)>,
     pub sandbox: Sandbox,
 }
 
@@ -127,6 +129,7 @@ mod linux {
                     .filter_map(|name| Some((name, env::var_os(name)?))),
             )
             .env("TMPDIR", &scratch)
+            .envs(spawn.env.iter().map(|(name, value)| (name, value)))
             .current_dir(&scratch)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

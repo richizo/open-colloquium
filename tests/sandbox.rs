@@ -120,6 +120,7 @@ fn spawn_in(scratch: &Path, script: &str) -> Spawn {
         args: vec!["-c".into(), script.into()],
         stdin: String::new(),
         scratch: scratch.into(),
+        env: vec![],
         sandbox: Sandbox {
             read: existing(&read),
             write: vec![],
@@ -189,6 +190,17 @@ fn prompt_arrives_on_stdin() {
     let mut spawn = stub("cat");
     spawn.stdin = "What is known?\n".into();
     assert_eq!(run(&spawn), Ok("What is known?\n".into()));
+}
+
+#[test]
+fn extra_environment_replaces_inherited_values() {
+    require_sandbox!();
+    let mut spawn = stub("echo \"$HOME $EXTRA\"");
+    spawn.env = vec![
+        ("HOME".into(), "/nowhere".into()),
+        ("EXTRA".into(), "yes".into()),
+    ];
+    assert_eq!(run(&spawn), Ok("/nowhere yes\n".into()));
 }
 
 #[test]
