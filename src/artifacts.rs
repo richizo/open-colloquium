@@ -17,8 +17,12 @@ pub struct ArtifactStore {
     root: PathBuf,
 }
 
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn hash_of(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex(&Sha256::digest(bytes))
 }
 
 impl ArtifactStore {
@@ -82,6 +86,14 @@ mod tests {
     use crate::testutil::temp_dir;
     use std::fs;
     use uuid::Uuid;
+
+    #[test]
+    fn hash_is_lowercase_hex_sha256() {
+        assert_eq!(
+            hash_of(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     fn store() -> (ArtifactStore, PathBuf, String) {
         let root = temp_dir();
