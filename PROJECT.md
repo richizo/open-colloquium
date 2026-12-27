@@ -54,6 +54,14 @@ work, and produce auditable recommendations. The human remains the director.
 A replacement for Herdr, a browser dashboard, training models, storing account
 passwords, circumventing quotas, or assuming agreement establishes truth.
 
+## Roadmap
+
+- [ ] Sandboxed providers for Claude Code and Codex.
+- [ ] Interactive terminal interface with slash commands.
+- [ ] Pending: integration driver for Antigravity (`agy`) inside the sandbox
+  ([#4](https://github.com/richizo/open-colloquium/issues/4)). Until then its
+  work is added with `submit` and `review`.
+
 ## Verified so far
 
 Verified with automated tests and fake providers only:
