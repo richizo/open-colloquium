@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Everything in the repository is in English.
-- New dependencies: `landlock` and `libc` only, under `cfg(target_os = "linux")`. Other platforms build and run fake projects.
+- New dependencies: `landlock` and `libc` under `cfg(target_os = "linux")`, plus `hyper`, `hyper-util`, `http-body-util` and `tokio` for the proxy, with minimal features. Other platforms build and run fake projects.
 - Automated tests never call a model. Real calls happen only in Task 2, announced to the owner before each round, at most 15 in total.
 - Never pass `--dangerously-skip-permissions` or `--dangerously-bypass-approvals-and-sandbox`. Never run a CLI through a shell.
 - Child environment: only `HOME`, `PATH`, `USER`, `LANG`, `TERM`, plus `HTTP_PROXY`, `HTTPS_PROXY` and lowercase forms set to the job proxy. Never `NO_PROXY`.
@@ -109,7 +109,7 @@ impl Proxy {
 | `drop_closes_tunnels` | |
 
 - [ ] **Step 2:** tests fail.
-- [ ] **Step 3:** Implement with std threads. Connect to the checked `SocketAddr`, never resolve twice. Cap concurrent connections at 64 and give the request line and headers a 10 s timeout.
+- [ ] **Step 3:** Implement with `hyper` 1.x (HTTP/1 server with upgrades) on a `tokio` current-thread runtime owned by a background thread, so the public API stays synchronous. Do not write HTTP parsing by hand. Connect to the checked `SocketAddr`, never resolve twice. Cap concurrent connections at 64 and give the request line and headers a 10 s timeout.
 - [ ] **Step 4:** tests pass.
 - [ ] **Step 5:** Commit `Add filtering job proxy`.
 

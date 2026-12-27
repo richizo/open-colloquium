@@ -171,7 +171,10 @@ message where Landlock is unavailable.
 
 ## Dependencies
 
-Adds `landlock`. Adds `libc` for process groups and the system call filter.
+Adds `landlock`. Adds `libc` for process groups and the system call filter. The
+proxy uses `hyper`, `hyper-util` and `tokio` for HTTP parsing and tunnelling;
+no mature embeddable filtering proxy crate was found, so only the policy is
+ours.
 
 ## Left to the builder
 
