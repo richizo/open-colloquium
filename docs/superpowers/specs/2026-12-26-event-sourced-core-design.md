@@ -43,7 +43,7 @@ encryption at rest, OS-level sandboxing, async runtime.
 |--------|----------------|------------|
 | `protocol` | Events, state, `apply` and `decide`. Pure, no I/O | nothing |
 | `store` | SQLite event log: append, load, verify | `protocol` |
-| `artifacts` | Content-addressed files | nothing |
+| `artifacts` | Content-addressed files | `protocol` (`ArtifactRef`) |
 | `adapters` | Provider trait and fake adapter | nothing |
 | `coordinator` | Use cases, job execution, packet building | all above |
 | `main` | CLI | `coordinator` |

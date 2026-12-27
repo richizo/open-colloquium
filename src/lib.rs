@@ -3,6 +3,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use uuid::Uuid;
 
+pub mod artifacts;
 pub mod protocol;
 pub mod store;
 #[cfg(test)]
