@@ -12,17 +12,23 @@ use open_colloquium::{
 use std::{
     collections::BTreeSet,
     env,
+    ffi::CString,
     fs::{self, File},
     io::{self, Read, Write},
+    mem,
     net::{TcpListener, TcpStream, UdpSocket},
     ops::{Deref, DerefMut},
     os::{
-        fd::AsRawFd,
-        unix::net::{UnixDatagram, UnixListener, UnixStream},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            fs::PermissionsExt,
+            net::{UnixDatagram, UnixListener, UnixStream},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    thread,
+    process::{self, Child, Command, Stdio},
+    ptr, thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -30,10 +36,10 @@ use uuid::Uuid;
 const LONG: Duration = Duration::from_secs(20);
 const HELPER_DIR: &str = "OC_SANDBOX_HELPER_DIR";
 
-macro_rules! require_landlock {
+macro_rules! require_sandbox {
     () => {
         if let Err(error) = supported() {
-            eprintln!("skipped: Landlock unavailable ({error:#})");
+            eprintln!("skipped: {error:#}");
             return;
         }
     };
@@ -92,21 +98,33 @@ fn stub(script: &str) -> Stub {
     }
 }
 
+fn existing(paths: &[&str]) -> Vec<PathBuf> {
+    let paths = paths.iter().map(PathBuf::from);
+    paths.filter(|path| path.exists()).collect()
+}
+
+/// The dynamic loader, which the kernel executes together with the program.
+fn loader() -> Vec<PathBuf> {
+    existing(&[
+        "/lib64/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-aarch64.so.1",
+        "/lib/ld-musl-x86_64.so.1",
+        "/lib/ld-musl-aarch64.so.1",
+    ])
+}
+
 fn spawn_in(scratch: &Path, script: &str) -> Spawn {
-    let system = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"];
+    let read = ["/usr", "/lib", "/lib64", "/etc/ld.so.cache", "/dev/null"];
     Spawn {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), script.into()],
         stdin: String::new(),
         scratch: scratch.into(),
         sandbox: Sandbox {
-            read: system
-                .iter()
-                .map(PathBuf::from)
-                .chain(["/dev/null".into()])
-                .filter(|path| path.exists())
-                .collect(),
+            read: existing(&read),
             write: vec![],
+            execute: loader().into_iter().chain(["/bin".into()]).collect(),
+            port: None,
         },
     }
 }
@@ -119,7 +137,7 @@ fn probe(name: &str, input: &str) -> Stub {
     stub.program = exe.clone();
     stub.args = ["--exact", name, "--ignored"].map(String::from).into();
     stub.stdin = input.into();
-    stub.sandbox.read.push(exe);
+    stub.sandbox.execute.push(exe);
     stub
 }
 
@@ -167,7 +185,7 @@ fn assert_gone(pid: i32) {
 
 #[test]
 fn prompt_arrives_on_stdin() {
-    require_landlock!();
+    require_sandbox!();
     let mut spawn = stub("cat");
     spawn.stdin = "What is known?\n".into();
     assert_eq!(run(&spawn), Ok("What is known?\n".into()));
@@ -175,7 +193,7 @@ fn prompt_arrives_on_stdin() {
 
 #[test]
 fn large_prompt_does_not_deadlock() {
-    require_landlock!();
+    require_sandbox!();
     let mut spawn = stub("cat");
     spawn.stdin = "p".repeat(MAX_ARTIFACT_BYTES);
     assert_eq!(run(&spawn).unwrap().len(), MAX_ARTIFACT_BYTES);
@@ -185,8 +203,11 @@ fn large_prompt_does_not_deadlock() {
 
 #[test]
 fn environment_is_filtered() {
-    require_landlock!();
+    require_sandbox!();
     env::set_var("ANTHROPIC_API_KEY", "x");
+    for name in ["HTTP_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] {
+        env::set_var(name, "owner.invalid");
+    }
     let mut stub = stub("env");
     let output = run(&stub).unwrap();
     let names: BTreeSet<&str> = output
@@ -194,27 +215,23 @@ fn environment_is_filtered() {
         .filter_map(|line| Some(line.split_once('=')?.0))
         .collect();
     let allowed = BTreeSet::from([
-        "HOME",
-        "PATH",
-        "USER",
-        "LANG",
-        "TERM",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "no_proxy",
-        "TMPDIR",
-        // Added by the shell itself.
-        "PWD",
-        "OLDPWD",
-        "SHLVL",
-        "_",
+        "HOME", "PATH", "USER", "LANG", "TERM", "TMPDIR", // Added by the shell itself.
+        "PWD", "OLDPWD", "SHLVL", "_",
     ]);
     let unexpected: Vec<_> = names.difference(&allowed).collect();
     assert!(unexpected.is_empty(), "{unexpected:?}");
     assert!(names.contains("HOME"));
+
+    stub.sandbox.port = Some(4321);
+    let output = run(&stub).unwrap();
+    let mut proxies: Vec<_> = output
+        .lines()
+        .filter(|line| line.to_lowercase().contains("proxy"))
+        .collect();
+    proxies.sort();
+    let proxy = "http://127.0.0.1:4321";
+    let expected = ["HTTPS_PROXY", "HTTP_PROXY", "http_proxy", "https_proxy"];
+    assert_eq!(proxies, expected.map(|name| format!("{name}={proxy}")));
 
     stub.args[1] = "echo \"$TMPDIR\"; pwd".into();
     let scratch = stub.scratch.canonicalize().unwrap();
@@ -224,7 +241,7 @@ fn environment_is_filtered() {
 
 #[test]
 fn decoy_outside_sandbox_is_unreadable() {
-    require_landlock!();
+    require_sandbox!();
     let dir = TempDir::new();
     let decoy = dir.join("decoy");
     fs::write(&decoy, "identity map").unwrap();
@@ -236,7 +253,7 @@ fn decoy_outside_sandbox_is_unreadable() {
 
 #[test]
 fn write_outside_scratch_fails() {
-    require_landlock!();
+    require_sandbox!();
     let outside = TempDir::new();
     let kept = outside.join("kept");
     fs::write(&kept, "original").unwrap();
@@ -253,7 +270,7 @@ fn write_outside_scratch_fails() {
 
 #[test]
 fn missing_sandbox_path_refuses_to_run() {
-    require_landlock!();
+    require_sandbox!();
     let mut spawn = stub("touch ran");
     let missing = spawn.scratch.join("missing");
     spawn.sandbox.read.push(missing);
@@ -263,7 +280,7 @@ fn missing_sandbox_path_refuses_to_run() {
 
 #[test]
 fn inherited_descriptors_are_closed() {
-    require_landlock!();
+    require_sandbox!();
     let file = File::open("/dev/null").unwrap();
     // F_DUPFD leaves close-on-exec unset, like a descriptor leaked by the parent shell.
     let leaked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
@@ -278,7 +295,7 @@ fn inherited_descriptors_are_closed() {
 
 #[test]
 fn timeout_kills_the_group() {
-    require_landlock!();
+    require_sandbox!();
     let spawn = stub("sleep 30 & echo $! > pid; wait");
     let pid_file = spawn.scratch.join("pid");
     let mut timeout = Duration::from_millis(200);
@@ -296,7 +313,7 @@ fn timeout_kills_the_group() {
 
 #[test]
 fn cancel_kills_the_group() {
-    require_landlock!();
+    require_sandbox!();
     let spawn = stub("sleep 30 & echo $! > pid; wait");
     let token = CancelToken::default();
     let remote = token.clone();
@@ -312,7 +329,7 @@ fn cancel_kills_the_group() {
 
 #[test]
 fn cancelled_token_starts_nothing() {
-    require_landlock!();
+    require_sandbox!();
     let spawn = stub("touch ran");
     let token = CancelToken::default();
     token.cancel();
@@ -323,7 +340,7 @@ fn cancelled_token_starts_nothing() {
 
 #[test]
 fn background_process_does_not_outlive_success() {
-    require_landlock!();
+    require_sandbox!();
     let spawn = stub("sleep 30 & echo $! > pid; echo answer");
     let started = Instant::now();
     assert_eq!(run(&spawn), Ok("answer\n".into()));
@@ -332,67 +349,38 @@ fn background_process_does_not_outlive_success() {
 }
 
 #[test]
-fn descendant_outside_the_group_cannot_block_the_runner() {
-    require_landlock!();
-    let spawn = stub("setsid sleep 6 & sleep 0.2; echo answer");
-    let started = Instant::now();
-    assert_eq!(run(&spawn), failed("output was not closed"));
-    assert!(started.elapsed() < Duration::from_secs(4));
-}
-
-#[test]
-#[ignore = "confined child for the test below"]
-fn leader_changes_group_probe() {
-    let Some(group) = probe_input() else { return };
-    assert_eq!(unsafe { libc::setpgid(0, group.parse().unwrap()) }, 0);
-    fs::write("pid", format!("{}\n", std::process::id())).unwrap();
-    thread::sleep(Duration::from_secs(8));
-}
-
-#[test]
-fn leader_that_changes_group_is_killed() {
-    require_landlock!();
-    let own_group = unsafe { libc::getpgrp() }.to_string();
-    let spawn = probe("leader_changes_group_probe", &own_group);
-    let token = CancelToken::default();
-    let remote = token.clone();
-    let pid_file = spawn.scratch.join("pid");
-    let canceller = thread::spawn(move || {
-        let pid = read_pid(&pid_file);
-        remote.cancel();
-        (pid, Instant::now())
-    });
-    assert_eq!(execute(&spawn, LONG, &token), Err(ProviderError::Cancelled));
-    let (pid, cancelled) = canceller.join().unwrap();
-    assert!(cancelled.elapsed() < Duration::from_secs(2));
-    assert_gone(pid);
+fn descendant_cannot_leave_the_group() {
+    require_sandbox!();
+    let spawn = stub("setsid echo escaped; echo answer");
+    assert_eq!(run(&spawn), Ok("answer\n".into()));
 }
 
 fn assert_denied<T>(result: io::Result<T>) {
     let error = result.err().expect("the call was allowed");
-    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
 }
 
 #[test]
 #[ignore = "confined child for the test below"]
 fn unix_socket_probe() {
     let Some(dir) = probe_input() else { return };
-    let dir = Path::new(&dir);
-    fs::write(dir.join("written"), "").unwrap();
-    assert_denied(UnixStream::connect(dir.join("stream")));
+    env::set_current_dir(dir).unwrap();
+    fs::write("written", "").unwrap();
+    assert_denied(UnixStream::connect("stream"));
     assert_denied(UnixDatagram::unbound());
     assert_denied(UnixDatagram::pair());
 
-    let mut pair = [0; 2];
-    let raw = libc::SOCK_RAW | libc::SOCK_CLOEXEC;
-    let result = unsafe { libc::socketpair(libc::AF_UNIX, raw, 0, pair.as_mut_ptr()) };
-    assert_eq!(result, -1);
-    assert_denied(Err::<(), _>(io::Error::last_os_error()));
+    for kind in [libc::SOCK_RAW, libc::SOCK_SEQPACKET] {
+        let mut pair = [0; 2];
+        let kind = kind | libc::SOCK_CLOEXEC;
+        assert_denied(check(unsafe {
+            libc::socketpair(libc::AF_UNIX, kind, 0, pair.as_mut_ptr())
+        }));
+    }
 
     let mut params = [0_u32; 30];
     let ring = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, params.as_mut_ptr()) };
-    assert_eq!(ring, -1);
-    assert_denied(Err::<(), _>(io::Error::last_os_error()));
+    assert_denied(check(ring));
 
     let (mut left, mut right) = UnixStream::pair().unwrap();
     left.write_all(b"x").unwrap();
@@ -401,14 +389,17 @@ fn unix_socket_probe() {
 
 #[test]
 fn unix_sockets_are_unreachable() {
-    require_landlock!();
+    require_sandbox!();
     let dir = TempDir::new();
-    let _stream = UnixListener::bind(dir.join("stream")).unwrap();
-    let datagram = UnixDatagram::bind(dir.join("datagram")).unwrap();
-    UnixStream::connect(dir.join("stream")).unwrap();
+    // Socket addresses hold about 100 bytes, which a long TMPDIR would exceed.
+    let handle = File::open(&*dir).unwrap();
+    let short = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    let _stream = UnixListener::bind(short.join("stream")).unwrap();
+    let datagram = UnixDatagram::bind(short.join("datagram")).unwrap();
+    UnixStream::connect(short.join("stream")).unwrap();
     // An end of a datagram pair can address any other socket, so pairs of that type are denied.
     let (pair, _other) = UnixDatagram::pair().unwrap();
-    pair.send_to(b"x", dir.join("datagram")).unwrap();
+    pair.send_to(b"x", short.join("datagram")).unwrap();
     assert_eq!(datagram.recv(&mut [0]).unwrap(), 1);
 
     let mut spawn = probe("unix_socket_probe", dir.to_str().unwrap());
@@ -417,29 +408,645 @@ fn unix_sockets_are_unreachable() {
     assert!(dir.join("written").exists());
 }
 
+fn check(result: impl Into<i64>) -> io::Result<()> {
+    if result.into() < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Makes a system call whose arguments are all plain integers.
+fn raw(number: libc::c_long, args: [libc::c_long; 4]) -> io::Result<()> {
+    let [a, b, c, d] = args;
+    check(unsafe { libc::syscall(number, a, b, c, d, 0, 0) })
+}
+
+/// Runs `action` in a fork, where a success cannot disturb this process.
+fn in_fork(action: fn() -> io::Result<()>) -> io::Result<()> {
+    unsafe {
+        let pid = libc::fork();
+        check(pid)?;
+        if pid == 0 {
+            let error = action().err().and_then(|error| error.raw_os_error());
+            libc::_exit(error.unwrap_or(0));
+        }
+        exit_result(pid)
+    }
+}
+
+/// Reads the exit code of a fork as an error number.
+fn exit_result(pid: libc::pid_t) -> io::Result<()> {
+    let mut status = 0;
+    check(unsafe { libc::waitpid(pid, &mut status, 0) })?;
+    assert!(libc::WIFEXITED(status));
+    match libc::WEXITSTATUS(status) {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+fn socket(domain: i32, kind: i32, protocol: i32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(domain, kind | libc::SOCK_CLOEXEC, protocol) };
+    check(fd)?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Connects by sending with TCP Fast Open, which Landlock does not check.
+fn fast_open(call: &str, port: u16) -> io::Result<()> {
+    let socket = socket(libc::AF_INET, libc::SOCK_STREAM, 0)?;
+    let fd = socket.as_raw_fd();
+    let flags = libc::MSG_FASTOPEN;
+    let mut data = *b"x";
+    unsafe {
+        let mut address: libc::sockaddr_in = mem::zeroed();
+        address.sin_family = libc::AF_INET as libc::sa_family_t;
+        address.sin_port = port.to_be();
+        address.sin_addr.s_addr = libc::INADDR_LOOPBACK.to_be();
+        let length = mem::size_of_val(&address) as libc::socklen_t;
+        let mut part = libc::iovec {
+            iov_base: data.as_mut_ptr().cast(),
+            iov_len: data.len(),
+        };
+        let mut message: libc::mmsghdr = mem::zeroed();
+        message.msg_hdr.msg_name = (&raw mut address).cast();
+        message.msg_hdr.msg_namelen = length;
+        message.msg_hdr.msg_iov = &mut part;
+        message.msg_hdr.msg_iovlen = 1;
+        match call {
+            "fastopen_sendto" => {
+                let address = (&raw const address).cast();
+                check(libc::sendto(fd, data.as_ptr().cast(), 1, flags, address, length) as i64)
+            }
+            "fastopen_sendmsg" => check(libc::sendmsg(fd, &message.msg_hdr, flags) as i64),
+            _ => check(libc::sendmmsg(fd, &mut message, 1, flags)),
+        }
+    }
+}
+
+/// Creates a System V object and removes it at once.
+fn system_v(get: libc::c_long, args: [libc::c_long; 3], control: libc::c_long) -> io::Result<()> {
+    let id = unsafe { libc::syscall(get, args[0], args[1], args[2]) };
+    check(id)?;
+    let remove = libc::c_long::from(libc::IPC_RMID);
+    if control == libc::SYS_semctl {
+        return raw(control, [id, 0, remove, 0]);
+    }
+    raw(control, [id, remove, 0, 0])
+}
+
+/// Makes the forbidden `call`. The meaning of `target` depends on it: a port, a PID or a path.
+fn attempt(call: &str, target: &str) -> io::Result<()> {
+    const F_SETOWN_EX: i32 = 15;
+    const F_OWNER_PID: i32 = 1;
+    const FIOSETOWN: libc::Ioctl = 0x8901;
+    const SIOCSPGRP: libc::Ioctl = 0x8902;
+    const KEYCTL_GET_KEYRING_ID: libc::c_long = 0;
+    const KEY_SPEC_PROCESS_KEYRING: libc::c_long = -2;
+    const NUMBERED: &str = "syscall_";
+
+    let port = || target.parse::<u16>().unwrap();
+    let pid = || target.parse::<i32>().unwrap();
+    let id = || libc::c_long::from(pid());
+    let path = CString::new(target).unwrap();
+    let path_arg = path.as_ptr() as libc::c_long;
+    let here = libc::c_long::from(libc::AT_FDCWD);
+    let me = unsafe { (libc::getuid(), libc::getgid()) };
+    let pair = UnixStream::pair()?.0;
+    let fd = pair.as_raw_fd();
+    let attribute = c"user.open-colloquium".as_ptr();
+
+    if let Some(number) = call.strip_prefix(NUMBERED) {
+        // Invalid arguments, so that a call that gets through has no effect.
+        let result = unsafe { libc::syscall(number.parse().unwrap(), -1, -1, -1, -1, -1, -1) };
+        return check(result);
+    }
+    match call {
+        "connect" => TcpStream::connect(("127.0.0.1", port())).map(drop),
+        "bind" => TcpListener::bind("127.0.0.1:0").map(drop),
+        "listen_unbound" => {
+            let socket = socket(libc::AF_INET, libc::SOCK_STREAM, 0)?;
+            check(unsafe { libc::listen(socket.as_raw_fd(), 1) })
+        }
+        "udp" => UdpSocket::bind("127.0.0.1:0")?
+            .send_to(b"x", ("127.0.0.1", port()))
+            .map(drop),
+        "fastopen_sendto" | "fastopen_sendmsg" | "fastopen_sendmmsg" => fast_open(call, port()),
+        "mptcp" => socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_MPTCP).map(drop),
+        "netlink" => socket(libc::AF_NETLINK, libc::SOCK_RAW, 0).map(drop),
+        "vsock" => socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0).map(drop),
+
+        // Signal 0 only checks permission.
+        "kill" => check(unsafe { libc::kill(pid(), 0) }),
+        "kill_group" => check(unsafe { libc::kill(-pid(), 0) }),
+        "tkill" => raw(libc::SYS_tkill, [id(), 0, 0, 0]),
+        "tgkill" => raw(libc::SYS_tgkill, [id(), id(), 0, 0]),
+        "pidfd_open" => raw(libc::SYS_pidfd_open, [id(), 0, 0, 0]),
+        "f_setown" => check(unsafe { libc::fcntl(fd, libc::F_SETOWN, pid()) }),
+        "f_setown_ex" => {
+            let owner = [F_OWNER_PID, pid()];
+            check(unsafe { libc::fcntl(fd, F_SETOWN_EX, owner.as_ptr()) })
+        }
+        "fiosetown" => check(unsafe { libc::ioctl(fd, FIOSETOWN, &pid()) }),
+        "siocspgrp" => check(unsafe { libc::ioctl(fd, SIOCSPGRP, &pid()) }),
+        "tiocsti" => check(unsafe { libc::ioctl(fd, libc::TIOCSTI, c"x".as_ptr()) }),
+        "tioclinux" => check(unsafe { libc::ioctl(fd, libc::TIOCLINUX, c"".as_ptr()) }),
+
+        "prlimit" => {
+            let mut limit: libc::rlimit = unsafe { mem::zeroed() };
+            let core = libc::RLIMIT_CORE;
+            check(unsafe { libc::prlimit(pid(), core, ptr::null(), &mut limit) })
+        }
+        "setpriority" => check(unsafe { libc::setpriority(libc::PRIO_PROCESS, id() as u32, 5) }),
+        "ioprio_set" => {
+            const WHO_PROCESS: libc::c_long = 1;
+            const LOWEST_BEST_EFFORT: libc::c_long = 2 << 13 | 7;
+            raw(
+                libc::SYS_ioprio_set,
+                [WHO_PROCESS, id(), LOWEST_BEST_EFFORT, 0],
+            )
+        }
+        "sched_setscheduler" => unsafe {
+            let parameters: libc::sched_param = mem::zeroed();
+            // Musl refuses to make this call.
+            check(libc::syscall(
+                libc::SYS_sched_setscheduler,
+                pid(),
+                libc::SCHED_OTHER,
+                &parameters,
+            ))
+        },
+        "sched_setaffinity" => unsafe {
+            let mut cpus: libc::cpu_set_t = mem::zeroed();
+            let size = mem::size_of_val(&cpus);
+            check(libc::sched_getaffinity(pid(), size, &mut cpus))?;
+            check(libc::sched_setaffinity(pid(), size, &cpus))
+        },
+
+        "shared_memory" => {
+            let private = libc::c_long::from(libc::IPC_PRIVATE);
+            system_v(libc::SYS_shmget, [private, 4096, 0o600], libc::SYS_shmctl)
+        }
+        "semaphore" => {
+            let private = libc::c_long::from(libc::IPC_PRIVATE);
+            system_v(libc::SYS_semget, [private, 1, 0o600], libc::SYS_semctl)
+        }
+        "message_queue" => {
+            let private = libc::c_long::from(libc::IPC_PRIVATE);
+            system_v(libc::SYS_msgget, [private, 0o600, 0], libc::SYS_msgctl)
+        }
+        "posix_queue" => unsafe {
+            let name = CString::new(format!("open-colloquium-{}", Uuid::new_v4())).unwrap();
+            let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
+            let attributes = ptr::null::<libc::mq_attr>();
+            check(libc::syscall(
+                libc::SYS_mq_open,
+                name.as_ptr(),
+                flags,
+                0o600,
+                attributes,
+            ))?;
+            check(libc::syscall(libc::SYS_mq_unlink, name.as_ptr()))
+        },
+        // The process keyring belongs to this process alone and ends with it.
+        "keyctl" => raw(
+            libc::SYS_keyctl,
+            [KEYCTL_GET_KEYRING_ID, KEY_SPEC_PROCESS_KEYRING, 1, 0],
+        ),
+        "add_key" => check(unsafe {
+            let (kind, name) = (c"user".as_ptr(), c"open-colloquium".as_ptr());
+            let ring = KEY_SPEC_PROCESS_KEYRING;
+            libc::syscall(libc::SYS_add_key, kind, name, c"x".as_ptr(), 1_usize, ring)
+        }),
+
+        "chmod" => check(unsafe { libc::chmod(path.as_ptr(), 0o644) }),
+        "fchmodat" => raw(libc::SYS_fchmodat, [here, path_arg, 0o644, 0]),
+        "fchmodat2" => raw(libc::SYS_fchmodat2, [here, path_arg, 0o644, 0]),
+        "chown" => check(unsafe { libc::chown(path.as_ptr(), me.0, me.1) }),
+        "lchown" => check(unsafe { libc::lchown(path.as_ptr(), me.0, me.1) }),
+        "utimensat" => raw(libc::SYS_utimensat, [here, path_arg, 0, 0]),
+        "setxattr" => {
+            check(unsafe { libc::setxattr(path.as_ptr(), attribute, c"x".as_ptr().cast(), 1, 0) })
+        }
+        "lsetxattr" => {
+            check(unsafe { libc::lsetxattr(path.as_ptr(), attribute, c"x".as_ptr().cast(), 1, 0) })
+        }
+        "removexattr" => check(unsafe { libc::removexattr(path.as_ptr(), attribute) }),
+
+        "setsid" => in_fork(|| check(unsafe { libc::setsid() })),
+        "setpgid" => in_fork(|| check(unsafe { libc::setpgid(0, 0) })),
+        "unshare" => in_fork(|| check(unsafe { libc::unshare(libc::CLONE_NEWUSER) })),
+        "clone_namespace" => unsafe {
+            let flags = libc::c_long::from(libc::CLONE_NEWUSER | libc::SIGCHLD);
+            let child = libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0);
+            check(child)?;
+            if child == 0 {
+                libc::_exit(0);
+            }
+            exit_result(child as libc::pid_t)
+        },
+        "clone3" => raw(libc::SYS_clone3, [0, 0, 0, 0]),
+        _ => panic!("unknown call {call}"),
+    }
+}
+
+/// Expects a target on the first line and calls on the second, and writes one error number for
+/// each call. Zero means that the call succeeded.
 #[test]
-#[ignore = "confined child for the test below"]
-fn network_probe() {
-    let Some(address) = probe_input() else { return };
-    let mut answer = String::new();
-    TcpStream::connect(address)
-        .unwrap()
-        .read_to_string(&mut answer)
+#[ignore = "child process for the tests below"]
+fn attempt_probe() {
+    let Some(input) = probe_input() else { return };
+    let (target, calls) = input.split_once('\n').unwrap();
+    let mut results = String::new();
+    for call in calls.split(' ') {
+        let error = match attempt(call, target) {
+            Ok(()) => 0,
+            Err(error) => error.raw_os_error().unwrap(),
+        };
+        results += &format!("{error}\n");
+    }
+    fs::write("results", results).unwrap();
+}
+
+fn read_results(dir: &Path) -> Vec<i32> {
+    let results = fs::read_to_string(dir.join("results")).unwrap();
+    results.lines().map(|line| line.parse().unwrap()).collect()
+}
+
+fn attempt_unconfined(target: &str, calls: &[&str]) -> Vec<i32> {
+    let dir = TempDir::new();
+    let mut child = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "attempt_probe", "--ignored"])
+        .current_dir(&*dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
         .unwrap();
-    assert_eq!(answer, "hello");
-    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    udp.send_to(b"x", udp.local_addr().unwrap()).unwrap();
-    assert_eq!(udp.recv(&mut [0]).unwrap(), 1);
+    let input = format!("{target}\n{}", calls.join(" "));
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    read_results(&dir)
+}
+
+fn attempt_confined(target: &str, calls: &[&str]) -> Vec<i32> {
+    let input = format!("{target}\n{}", calls.join(" "));
+    let spawn = probe("attempt_probe", &input);
+    run(&spawn).unwrap();
+    read_results(&spawn.scratch)
+}
+
+/// Asserts that every call works without the sandbox and gives `error` inside it.
+fn assert_blocked(error: i32, target: &str, calls: &[&str]) {
+    let unconfined = attempt_unconfined(target, calls);
+    assert_eq!(unconfined, vec![0; calls.len()], "unconfined {calls:?}");
+    let confined = attempt_confined(target, calls);
+    assert_eq!(confined, vec![error; calls.len()], "confined {calls:?}");
+}
+
+/// Like `assert_blocked`, for calls that some hosts refuse or that fail for another reason.
+fn assert_blocked_if_possible(error: i32, target: &str, calls: &[&str]) {
+    let unconfined = attempt_unconfined(target, calls);
+    for (call, result) in calls.iter().zip(unconfined) {
+        if result == error {
+            eprintln!("no positive control: this host itself refuses {call}");
+        }
+    }
+    let confined = attempt_confined(target, calls);
+    assert_eq!(confined, vec![error; calls.len()], "confined {calls:?}");
+}
+
+fn local_listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    (listener, port)
+}
+
+/// A process outside the group of any confined child. Killed when dropped.
+struct Bystander(Child);
+
+impl Bystander {
+    fn new() -> Self {
+        let mut command = Command::new("/bin/sleep");
+        Self(command.arg("60").process_group(0).spawn().unwrap())
+    }
+
+    fn pid(&self) -> String {
+        self.0.id().to_string()
+    }
+}
+
+impl Drop for Bystander {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 #[test]
-fn network_stays_open() {
-    require_landlock!();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
+fn unlisted_tcp_port_is_unreachable() {
+    require_sandbox!();
+    let (_listener, port) = local_listener();
+    assert_blocked(libc::EACCES, &port, &["connect"]);
+}
+
+#[test]
+#[ignore = "confined child for the test below"]
+fn allowed_port_probe() {
+    let Some(ports) = probe_input() else { return };
+    let (allowed, other) = ports.split_once(' ').unwrap();
+    let connect = |port: &str| TcpStream::connect(("127.0.0.1", port.parse().unwrap()));
+    let mut answer = String::new();
+    let mut stream = connect(allowed).unwrap();
+    stream.read_to_string(&mut answer).unwrap();
+    assert_eq!(answer, "hello");
+    let error = connect(other).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+}
+
+#[test]
+fn only_the_allowed_port_is_reachable() {
+    require_sandbox!();
+    let (listener, port) = local_listener();
+    let (_other, other_port) = local_listener();
     // Not joined: it would block forever if the child never connected.
     thread::spawn(move || listener.accept().unwrap().0.write_all(b"hello"));
-    run(&probe("network_probe", &address)).unwrap();
+    let mut spawn = probe("allowed_port_probe", &format!("{port} {other_port}"));
+    spawn.sandbox.port = Some(port.parse().unwrap());
+    run(&spawn).unwrap();
+}
+
+#[test]
+fn child_cannot_listen() {
+    require_sandbox!();
+    assert_blocked(libc::EACCES, "", &["bind"]);
+    // Listening on an unbound socket picks a port without the check that Landlock makes in bind.
+    assert_blocked(libc::EPERM, "", &["listen_unbound"]);
+}
+
+#[test]
+fn udp_is_denied() {
+    require_sandbox!();
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = receiver.local_addr().unwrap().port().to_string();
+    assert_blocked(libc::EPERM, &port, &["udp"]);
+}
+
+#[test]
+fn tcp_fast_open_is_denied() {
+    require_sandbox!();
+    let (_listener, port) = local_listener();
+    let calls = ["fastopen_sendto", "fastopen_sendmsg", "fastopen_sendmmsg"];
+    assert_blocked_if_possible(libc::EPERM, &port, &calls);
+}
+
+#[test]
+fn other_socket_types_are_denied() {
+    require_sandbox!();
+    assert_blocked(libc::EPERM, "", &["netlink"]);
+    assert_blocked_if_possible(libc::EPERM, "", &["mptcp", "vsock"]);
+}
+
+#[test]
+fn other_processes_cannot_be_signalled() {
+    require_sandbox!();
+    let calls = [
+        "kill",
+        "kill_group",
+        "tkill",
+        "tgkill",
+        "pidfd_open",
+        "f_setown",
+        "f_setown_ex",
+        "fiosetown",
+        "siocspgrp",
+    ];
+    assert_blocked(libc::EPERM, &Bystander::new().pid(), &calls);
+}
+
+#[test]
+fn terminal_input_cannot_be_injected() {
+    require_sandbox!();
+    assert_blocked_if_possible(libc::EPERM, "", &["tiocsti", "tioclinux"]);
+}
+
+#[test]
+fn limits_and_priority_of_other_processes_are_protected() {
+    require_sandbox!();
+    let calls = [
+        "prlimit",
+        "setpriority",
+        "ioprio_set",
+        "sched_setscheduler",
+        "sched_setaffinity",
+    ];
+    assert_blocked(libc::EPERM, &Bystander::new().pid(), &calls);
+}
+
+#[test]
+fn system_v_ipc_is_denied() {
+    require_sandbox!();
+    let calls = ["shared_memory", "semaphore", "message_queue"];
+    assert_blocked(libc::EPERM, "", &calls);
+}
+
+#[test]
+fn posix_message_queues_are_denied() {
+    require_sandbox!();
+    assert_blocked_if_possible(libc::EPERM, "", &["posix_queue"]);
+}
+
+#[test]
+fn keyring_is_denied() {
+    require_sandbox!();
+    assert_blocked_if_possible(libc::EPERM, "", &["keyctl", "add_key"]);
+}
+
+#[test]
+fn file_metadata_cannot_be_changed_by_path() {
+    require_sandbox!();
+    let dir = TempDir::new();
+    let file = dir.join("file");
+    fs::write(&file, "").unwrap();
+    let file = file.to_str().unwrap();
+    let calls = ["chmod", "fchmodat", "chown", "lchown", "utimensat"];
+    assert_blocked(libc::EPERM, file, &calls);
+    // Old kernels lack the first call and some file systems lack attributes.
+    let calls = ["fchmodat2", "setxattr", "lsetxattr", "removexattr"];
+    assert_blocked_if_possible(libc::EPERM, file, &calls);
+}
+
+#[test]
+fn child_cannot_leave_its_session_or_group() {
+    require_sandbox!();
+    assert_blocked(libc::EPERM, "", &["setsid", "setpgid"]);
+}
+
+#[test]
+fn namespaces_are_denied() {
+    require_sandbox!();
+    assert_blocked_if_possible(libc::EPERM, "", &["unshare", "clone_namespace"]);
+    // The C library falls back to clone, whose flags the filter can read.
+    assert_blocked_if_possible(libc::ENOSYS, "", &["clone3"]);
+}
+
+/// Covers the denied calls that have no test of their own.
+#[test]
+fn remaining_calls_are_denied() {
+    require_sandbox!();
+    let numbers = [
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_pidfd_send_signal,
+        libc::SYS_kcmp,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_shmat,
+        libc::SYS_shmctl,
+        libc::SYS_shmdt,
+        libc::SYS_semop,
+        libc::SYS_semtimedop,
+        libc::SYS_semctl,
+        libc::SYS_msgsnd,
+        libc::SYS_msgrcv,
+        libc::SYS_msgctl,
+        libc::SYS_mq_unlink,
+        libc::SYS_mq_timedsend,
+        libc::SYS_mq_timedreceive,
+        libc::SYS_mq_notify,
+        libc::SYS_mq_getsetattr,
+        libc::SYS_request_key,
+        libc::SYS_bpf,
+        libc::SYS_perf_event_open,
+        libc::SYS_userfaultfd,
+        libc::SYS_setns,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_pivot_root,
+        libc::SYS_open_tree,
+        libc::SYS_move_mount,
+        libc::SYS_fsopen,
+        libc::SYS_fsconfig,
+        libc::SYS_fsmount,
+        libc::SYS_fspick,
+        libc::SYS_mount_setattr,
+        libc::SYS_sched_setparam,
+        libc::SYS_sched_setattr,
+        libc::SYS_fchown,
+        libc::SYS_fchownat,
+        libc::SYS_fsetxattr,
+        libc::SYS_lremovexattr,
+        libc::SYS_fremovexattr,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utime,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utimes,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_futimesat,
+    ];
+    for number in numbers {
+        let result = attempt_confined("", &[&format!("syscall_{number}")]);
+        assert_eq!(result, [libc::EPERM], "{number}");
+    }
+}
+
+#[test]
+fn calls_newer_than_the_filter_do_not_exist() {
+    require_sandbox!();
+    const SETXATTRAT: i32 = 463;
+    const FILE_SETATTR: i32 = 469;
+    for number in [SETXATTRAT, FILE_SETATTR, 1000] {
+        let result = attempt_confined("", &[&format!("syscall_{number}")]);
+        assert_eq!(result, [libc::ENOSYS], "{number}");
+    }
+}
+
+#[test]
+#[ignore = "confined child for the test below"]
+fn normal_work_probe() {
+    if probe_input().is_none() {
+        return;
+    }
+    let pid = process::id() as libc::pid_t;
+    let id = libc::c_long::from(pid);
+    thread::spawn(|| ()).join().unwrap();
+    assert!(Command::new("/bin/true").status().unwrap().success());
+
+    for target in [pid, -pid, 0] {
+        check(unsafe { libc::kill(target, 0) }).unwrap();
+    }
+    raw(libc::SYS_tgkill, [id, id, 0, 0]).unwrap();
+    for target in [pid, 0] {
+        attempt("prlimit", &target.to_string()).unwrap();
+        attempt("sched_setaffinity", &target.to_string()).unwrap();
+    }
+    let file = File::create("file").unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o700))
+        .unwrap();
+}
+
+#[test]
+fn normal_work_is_possible() {
+    require_sandbox!();
+    run(&probe("normal_work_probe", "")).unwrap();
+}
+
+#[test]
+fn unlisted_program_cannot_be_executed() {
+    require_sandbox!();
+    let mut spawn = stub("/bin/cat /dev/null && echo ran");
+    assert_eq!(run(&spawn), Ok("ran\n".into()));
+    spawn.sandbox.execute = loader();
+    spawn.sandbox.execute.push("/bin/sh".into());
+    assert_eq!(run(&spawn), failed("exit code 126"));
+    spawn.sandbox.execute = loader();
+    assert_eq!(run(&spawn), failed("could not start"));
+}
+
+#[test]
+fn written_file_cannot_be_executed() {
+    require_sandbox!();
+    let script = "cat /bin/true > copy && chmod 700 copy; ./copy";
+    let dir = TempDir::new();
+    let mut unconfined = Command::new("/bin/sh");
+    unconfined.args(["-c", script]).current_dir(&*dir);
+    assert!(unconfined.status().unwrap().success());
+
+    // The child cannot use chmod, so the file is already executable.
+    let spawn = stub("cat /bin/true > copy; ./copy");
+    let copy = spawn.scratch.join("copy");
+    fs::write(&copy, "").unwrap();
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(run(&spawn), failed("exit code 126"));
+    assert!(fs::metadata(copy).unwrap().len() > 0);
+}
+
+#[test]
+fn writable_path_cannot_also_be_executable() {
+    require_sandbox!();
+    let dir = TempDir::new();
+    let inner = dir.join("inner");
+    fs::create_dir(&inner).unwrap();
+    for (execute, write) in [(&*dir, &*inner), (&*inner, &*dir), (&*dir, &*dir)] {
+        let mut spawn = stub("echo ran");
+        spawn.sandbox.execute.push(execute.into());
+        assert_eq!(run(&spawn), Ok("ran\n".into()));
+        spawn.sandbox.write.push(write.into());
+        assert_eq!(run(&spawn), failed("sandbox unavailable"));
+    }
+}
+
+#[test]
+fn new_files_are_private() {
+    require_sandbox!();
+    let spawn = stub("umask; echo x > file");
+    assert_eq!(run(&spawn), Ok("0077\n".into()));
+    let file = fs::metadata(spawn.scratch.join("file")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o600);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -461,7 +1068,7 @@ fn foreign_abi_probe() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn foreign_syscall_abis_are_killed() {
-    require_landlock!();
+    require_sandbox!();
     for abi in ["x32", "i386"] {
         let killed = failed(&format!("killed by signal {}", libc::SIGSYS));
         assert_eq!(run(&probe("foreign_abi_probe", abi)), killed, "{abi}");
@@ -514,7 +1121,7 @@ fn runner_helper() {
 
 #[test]
 fn child_dies_with_parent() {
-    require_landlock!();
+    require_sandbox!();
     let scratch = TempDir::new();
     let mut helper = start_helper("runner_helper", &scratch);
     let child = read_pid(&scratch.join("child"));
@@ -529,7 +1136,7 @@ fn child_dies_with_parent() {
 
 #[test]
 fn interrupt_kills_the_group() {
-    require_landlock!();
+    require_sandbox!();
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         let scratch = TempDir::new();
         let mut helper = start_helper("runner_helper", &scratch);
@@ -545,7 +1152,7 @@ fn interrupt_kills_the_group() {
 
 #[test]
 fn oversized_output_is_rejected() {
-    require_landlock!();
+    require_sandbox!();
     let script = |bytes: usize| format!("head -c {bytes} /dev/zero");
     let mut spawn = stub(&script(MAX_ARTIFACT_BYTES + 1));
     spawn.sandbox.read.push("/dev/zero".into());
@@ -558,7 +1165,7 @@ fn oversized_output_is_rejected() {
 
 #[test]
 fn failure_reports_exit_code_only() {
-    require_landlock!();
+    require_sandbox!();
     let spawn = stub("echo secret >&2; echo partial; exit 3");
     assert_eq!(run(&spawn), failed("exit code 3"));
     let spawn = stub("kill -TERM $$");
@@ -567,7 +1174,7 @@ fn failure_reports_exit_code_only() {
 
 #[test]
 fn missing_program_is_reported_without_details() {
-    require_landlock!();
+    require_sandbox!();
     let mut spawn = stub("");
     spawn.program = "/nonexistent/secret".into();
     assert_eq!(run(&spawn), failed("could not start"));
@@ -575,7 +1182,7 @@ fn missing_program_is_reported_without_details() {
 
 #[test]
 fn non_utf8_output_is_rejected() {
-    require_landlock!();
+    require_sandbox!();
     let spawn = stub("printf '\\377'");
     assert_eq!(run(&spawn), failed("output is not UTF-8"));
 }

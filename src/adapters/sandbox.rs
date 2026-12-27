@@ -1,24 +1,39 @@
 //! Confinement of a child process. There is no unconfined fallback.
 //!
-//! Landlock limits which files the child can open, create, change or remove. A seccomp filter
-//! keeps it from Unix sockets, named or abstract, so it cannot ask a local daemon such as D-Bus,
-//! systemd or Docker to act for it. Inherited descriptors are closed, except the standard ones.
+//! Landlock limits which files the child can open, create, change, remove or execute, and which
+//! TCP port it can connect to. A seccomp filter denies all other sockets except connected local
+//! stream pairs, and access to other processes, shared kernel objects, namespaces and file
+//! metadata by path. Inherited descriptors are closed, except the standard ones. New files are
+//! private to the owner.
 //!
 //! What stays open:
-//! - the network, including services that listen on localhost
-//! - signals to other processes of the same user
-//! - metadata: the child can test whether a path exists, and read or change the mode, owner,
-//!   times and extended attributes of any file as far as the user's own permissions allow
+//! - every address that listens on the allowed port, not only the local proxy
+//! - running other code: a listed interpreter or dynamic loader runs any file the child can read,
+//!   and an anonymous memory file can be executed. That code is confined in the same way.
+//! - reading metadata of any path the user can reach: whether it exists, its size, mode, owner,
+//!   times and extended attributes. Watching a directory also reveals the names of files that
+//!   change in it.
+//! - changing the mode of any file that the child can open, even if it is only readable
+//! - learning which processes exist, and their priority and scheduling
+//! - processor time, memory, disk space and the number of processes, which have no limit here
+//! - outliving a coordinator that is killed before it can kill the group: only the first process
+//!   gets a signal then, and it can turn that off
 
 use std::path::PathBuf;
 
 /// Paths a child may use, each including everything beneath it. Anything not listed is denied.
 #[derive(Clone)]
 pub struct Sandbox {
-    /// Readable and executable.
+    /// Readable. Not executable.
     pub read: Vec<PathBuf>,
-    /// Readable, executable and writable.
+    /// Readable and writable. Not executable, and it must not overlap with `execute`.
     pub write: Vec<PathBuf>,
+    /// Readable and executable. A dynamically linked program also needs its loader here, for
+    /// example `/lib64/ld-linux-x86-64.so.2`; its libraries need only `read`. A script needs its
+    /// interpreter.
+    pub execute: Vec<PathBuf>,
+    /// The only TCP port that the child may connect to, at any address.
+    pub port: Option<u16>,
 }
 
 #[cfg(target_os = "linux")]
@@ -27,25 +42,26 @@ pub use linux::{confine, supported};
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{super::seccomp::Filter, Sandbox};
-    use anyhow::{Context, Result};
+    use anyhow::{ensure, Context, Result};
     use landlock::{
-        Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-        RulesetCreated, RulesetCreatedAttr, RulesetStatus, ABI,
+        Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
+        PathFd, Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, ABI,
     };
     use std::{
         io,
         os::unix::process::CommandExt,
-        path::Path,
+        path::{Path, PathBuf},
         process::{self, Command},
     };
 
-    // V3 is the first version that covers truncation, so older kernels are refused.
-    const REQUIRED_ABI: ABI = ABI::V3;
+    // V4 is the first version that covers TCP, so older kernels are refused.
+    const REQUIRED_ABI: ABI = ABI::V4;
 
     fn ruleset() -> Result<RulesetCreated> {
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(AccessFs::from_all(REQUIRED_ABI))
+            .and_then(|ruleset| ruleset.handle_access(AccessNet::from_all(REQUIRED_ABI)))
             .and_then(Ruleset::create)
             .context("This kernel cannot enforce the Landlock sandbox")
     }
@@ -57,11 +73,11 @@ mod linux {
         Ok(())
     }
 
-    fn allow(ruleset: RulesetCreated, path: &Path, write: bool) -> Result<RulesetCreated> {
-        let mut access = AccessFs::from_read(REQUIRED_ABI);
-        if write {
-            access |= AccessFs::from_write(REQUIRED_ABI);
-        }
+    fn allow(
+        ruleset: RulesetCreated,
+        path: &Path,
+        mut access: BitFlags<AccessFs>,
+    ) -> Result<RulesetCreated> {
         let context = || format!("Cannot allow {} in the sandbox", path.display());
         if !path.metadata().with_context(context)?.is_dir() {
             access &= AccessFs::from_file(REQUIRED_ABI);
@@ -72,16 +88,52 @@ mod linux {
             .with_context(context)
     }
 
-    /// Restricts `command` to `sandbox` and ties its life to the thread that spawns it: that
-    /// thread must stay alive until the child is reaped.
-    pub fn confine(command: &mut Command, sandbox: &Sandbox) -> Result<()> {
-        let filter = Filter::new()?;
-        let mut ruleset = ruleset()?;
-        for path in &sandbox.read {
-            ruleset = allow(ruleset, path, false)?;
+    /// Landlock adds up the rights of nested rules, so a writable path inside an executable one
+    /// would let the child run what it wrote.
+    fn check_overlap(sandbox: &Sandbox) -> Result<()> {
+        let resolve = |paths: &[PathBuf]| -> Result<Vec<PathBuf>> {
+            let resolve = |path: &PathBuf| {
+                path.canonicalize()
+                    .with_context(|| format!("Cannot allow {} in the sandbox", path.display()))
+            };
+            paths.iter().map(resolve).collect()
+        };
+        let writable = resolve(&sandbox.write)?;
+        for execute in resolve(&sandbox.execute)? {
+            for write in &writable {
+                ensure!(
+                    !write.starts_with(&execute) && !execute.starts_with(write),
+                    "{} would be both writable and executable in the sandbox",
+                    write.display()
+                );
+            }
         }
-        for path in &sandbox.write {
-            ruleset = allow(ruleset, path, true)?;
+        Ok(())
+    }
+
+    /// Restricts `command` to `sandbox` and ties its life to the thread that spawns it: that
+    /// thread must stay alive until the child is reaped. The command must start its own process
+    /// group, because the child may signal its whole group.
+    pub fn confine(command: &mut Command, sandbox: &Sandbox) -> Result<()> {
+        check_overlap(sandbox)?;
+        let mut filter = Filter::new()?;
+        let mut ruleset = ruleset()?;
+        let execute = AccessFs::from_read(REQUIRED_ABI);
+        let read = execute & !AccessFs::Execute;
+        let write = read | AccessFs::from_write(REQUIRED_ABI);
+        for (paths, access) in [
+            (&sandbox.read, read),
+            (&sandbox.write, write),
+            (&sandbox.execute, execute),
+        ] {
+            for path in paths {
+                ruleset = allow(ruleset, path, access)?;
+            }
+        }
+        if let Some(port) = sandbox.port {
+            ruleset = ruleset
+                .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
+                .with_context(|| format!("Cannot allow port {port} in the sandbox"))?;
         }
         let mut ruleset = Some(ruleset);
         let parent = process::id();
@@ -91,6 +143,8 @@ mod linux {
             command.pre_exec(move || {
                 die_with(parent)?;
                 close_inherited_on_exec()?;
+                require_own_group()?;
+                libc::umask(0o077);
                 let denied = || io::Error::from_raw_os_error(libc::EPERM);
                 let status = ruleset
                     .take()
@@ -116,6 +170,14 @@ mod linux {
             if libc::getppid() as u32 != parent {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
             }
+        }
+        Ok(())
+    }
+
+    fn require_own_group() -> io::Result<()> {
+        // SAFETY: plain system calls without pointers.
+        if unsafe { libc::getpgrp() != libc::getpid() } {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
         }
         Ok(())
     }

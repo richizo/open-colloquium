@@ -34,19 +34,8 @@ mod linux {
 
     const POLL: Duration = Duration::from_millis(10);
     const DRAIN: Duration = Duration::from_secs(2);
-    const ENVIRONMENT: [&str; 11] = [
-        "HOME",
-        "PATH",
-        "USER",
-        "LANG",
-        "TERM",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "no_proxy",
-    ];
+    const ENVIRONMENT: [&str; 5] = ["HOME", "PATH", "USER", "LANG", "TERM"];
+    const PROXY_VARIABLES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
 
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -100,7 +89,7 @@ mod linux {
             }
             let pid = self.leader.id() as libc::pid_t;
             // SAFETY: the leader is not reaped yet, so neither its PID nor the group ID can have
-            // been reused. The leader needs its own signal because it may have left the group.
+            // been reused. The sandbox keeps the leader in its group; its own signal is a safeguard.
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
                 libc::kill(pid, libc::SIGKILL);
@@ -143,6 +132,10 @@ mod linux {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        if let Some(port) = sandbox.port {
+            let proxy = format!("http://127.0.0.1:{port}");
+            command.envs(PROXY_VARIABLES.map(|name| (name, &proxy)));
+        }
         confine(&mut command, &sandbox).map_err(|_| failed("sandbox unavailable"))?;
         Ok(command)
     }
@@ -168,8 +161,8 @@ mod linux {
         };
         let output = start_pipes(&mut group.leader, spawn.stdin.clone());
 
-        // A descendant that left the group can hold the pipes open, so the threads serving them
-        // are never joined.
+        // A process that survived the group could hold the pipes open, so the threads serving
+        // them are never joined.
         let mut received = None;
         while !group
             .leader_exited()
