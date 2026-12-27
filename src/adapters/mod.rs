@@ -3,6 +3,8 @@
 mod fake;
 pub mod process;
 pub mod sandbox;
+#[cfg(target_os = "linux")]
+mod seccomp;
 
 pub use fake::{FakeBehavior, FakeProvider};
 

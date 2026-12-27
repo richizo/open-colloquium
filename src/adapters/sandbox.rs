@@ -1,4 +1,14 @@
-//! Landlock confinement of a child process. There is no unconfined fallback.
+//! Confinement of a child process. There is no unconfined fallback.
+//!
+//! Landlock limits which files the child can open, create, change or remove. A seccomp filter
+//! keeps it from Unix sockets, named or abstract, so it cannot ask a local daemon such as D-Bus,
+//! systemd or Docker to act for it. Inherited descriptors are closed, except the standard ones.
+//!
+//! What stays open:
+//! - the network, including services that listen on localhost
+//! - signals to other processes of the same user
+//! - metadata: the child can test whether a path exists, and read or change the mode, owner,
+//!   times and extended attributes of any file as far as the user's own permissions allow
 
 use std::path::PathBuf;
 
@@ -16,7 +26,7 @@ pub use linux::{confine, supported};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::Sandbox;
+    use super::{super::seccomp::Filter, Sandbox};
     use anyhow::{Context, Result};
     use landlock::{
         Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
@@ -42,7 +52,9 @@ mod linux {
 
     /// Checks that the kernel can enforce the whole sandbox.
     pub fn supported() -> Result<()> {
-        ruleset().map(drop)
+        ruleset()?;
+        Filter::new()?;
+        Ok(())
     }
 
     fn allow(ruleset: RulesetCreated, path: &Path, write: bool) -> Result<RulesetCreated> {
@@ -61,8 +73,9 @@ mod linux {
     }
 
     /// Restricts `command` to `sandbox` and ties its life to the thread that spawns it: that
-    /// thread must stay alive until the child is reaped. The command can be spawned only once.
+    /// thread must stay alive until the child is reaped.
     pub fn confine(command: &mut Command, sandbox: &Sandbox) -> Result<()> {
+        let filter = Filter::new()?;
         let mut ruleset = ruleset()?;
         for path in &sandbox.read {
             ruleset = allow(ruleset, path, false)?;
@@ -87,7 +100,7 @@ mod linux {
                 if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
                     return Err(denied());
                 }
-                Ok(())
+                filter.install()
             });
         }
         Ok(())

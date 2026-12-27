@@ -54,17 +54,18 @@ mod linux {
         INTERRUPTED.store(true, Ordering::SeqCst);
     }
 
-    /// Makes SIGINT and SIGTERM stop the running child instead of this process. Children have
-    /// their own process group, so the terminal does not deliver Ctrl-C to them.
+    /// Makes SIGINT, SIGTERM and SIGHUP stop the running child instead of this process. Children
+    /// have their own process group, so the terminal does not deliver Ctrl-C to them.
     pub fn install_interrupt_handler() {
-        for signal in [libc::SIGINT, libc::SIGTERM] {
-            // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
-            unsafe {
-                libc::signal(
-                    signal,
-                    on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t,
-                )
-            };
+        let handler = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+        unsafe {
+            libc::signal(libc::SIGINT, handler);
+            libc::signal(libc::SIGTERM, handler);
+            // A hangup that was already ignored means that the owner used nohup.
+            if libc::signal(libc::SIGHUP, handler) == libc::SIG_IGN {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
         }
     }
 
@@ -97,8 +98,13 @@ mod linux {
             if let Some(status) = self.status {
                 return Ok(status);
             }
-            // SAFETY: the leader is not reaped yet, so the group ID cannot have been reused.
-            unsafe { libc::kill(-(self.leader.id() as libc::pid_t), libc::SIGKILL) };
+            let pid = self.leader.id() as libc::pid_t;
+            // SAFETY: the leader is not reaped yet, so neither its PID nor the group ID can have
+            // been reused. The leader needs its own signal because it may have left the group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
             let status = self.leader.wait()?;
             self.status = Some(status);
             Ok(status)
