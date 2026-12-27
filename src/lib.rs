@@ -3,6 +3,8 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use uuid::Uuid;
 
+pub mod protocol;
+
 pub const AGENTS: [&str; 3] = ["claude", "codex", "antigravity"];
 
 pub struct Council {
