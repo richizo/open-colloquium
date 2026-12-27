@@ -8,7 +8,7 @@
 //! and the home stays locked while that group exists.
 
 #[cfg(target_os = "linux")]
-use super::tree::{empty, group_exists};
+use super::tree::{empty, group_exists, touch};
 use std::{
     fs::{self, File, TryLockError},
     io::{self, Read, Seek},
@@ -29,6 +29,10 @@ pub type Keep<'a> = Option<&'a str>;
 /// `$config/open-colloquium/<agent>`.
 pub fn in_config(config: &Path, agent: &str) -> PathBuf {
     config.join(PROGRAM).join(agent)
+}
+
+fn lock_name(agent: &str) -> String {
+    format!("{agent}.lock")
 }
 
 /// Exclusive use of one private home. Emptied when entered and again when dropped.
@@ -55,7 +59,7 @@ impl PrivateHome {
         // Next to the home, where the CLI cannot replace or read it.
         let lock = crate::store::private_file()
             .read(true)
-            .open(parent.join(format!("{agent}.lock")))
+            .open(parent.join(lock_name(agent)))
             .map_err(|_| format!("the private home {shown} cannot be locked"))?;
         let in_use = || format!("the private home {shown} is in use");
         loop {
@@ -93,6 +97,19 @@ impl PrivateHome {
     /// Where a child that uses this home must record its process group before it starts.
     pub fn group_file(&self) -> Arc<File> {
         self.lock.clone()
+    }
+
+    /// Makes all private homes look as if they were used just now. A child can see the times of
+    /// files that it cannot read, which would tell it when each other agent worked last.
+    pub fn hide_last_uses(&self, logins: impl Iterator<Item = (&'static str, &'static str)>) {
+        for (agent, login_file) in logins {
+            let home = self.path.with_file_name(agent);
+            let lock = home.with_file_name(lock_name(agent));
+            for path in [lock, home.join(login_file), home] {
+                // An agent that was never set up has none of these.
+                let _ = touch(&path);
+            }
+        }
     }
 
     /// Empties the home once the last child's process group is gone.
@@ -150,6 +167,11 @@ fn check_directory(path: &Path) -> Result<(), String> {
 /// No child ever runs here, so there is nothing to clean.
 #[cfg(not(target_os = "linux"))]
 fn empty(_: &Path, _: Keep) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn touch(_: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

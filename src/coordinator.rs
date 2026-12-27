@@ -1,15 +1,19 @@
 //! Use cases. The only module that sees both the event log and artifact bodies.
 
-use crate::adapters::{process::interrupted, CancelToken, Provider, ProviderError, Request};
+use crate::adapters::{
+    cli::open_to_agents, process::interrupted, proxy::MAX_RECORDS, CancelToken, Provider,
+    ProviderError, Request,
+};
 use crate::artifacts::{ArtifactStore, MAX_ARTIFACT_BYTES};
 use crate::protocol::{
-    decide, replay, Command, Event, FailureReason, JobKey, Phase, State, AGENTS, MAX_ATTEMPTS,
+    decide, replay, Command, Egress, Event, FailureReason, JobKey, Phase, State, AGENTS,
+    MAX_ATTEMPTS,
 };
 use crate::store::{private_file, EventStore};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::{thread, time::Duration};
+use std::path::{absolute, Component, Path, PathBuf};
+use std::{fs::File, thread, time::Duration};
 use uuid::Uuid;
 
 /// Actor recorded for actions taken by the human through the CLI.
@@ -18,6 +22,10 @@ const DIRECTOR: &str = "director";
 const COORDINATOR: &str = "coordinator";
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 const MAX_REASON_CHARS: usize = 200;
+const MAX_REFUSED: usize = 100;
+const MAX_REFUSED_SHOWN: usize = 5;
+/// The longest host name, brackets or a dot, and a port.
+const MAX_HOST_CHARS: usize = 262;
 
 pub struct RunOptions {
     /// Limit for each job.
@@ -41,6 +49,16 @@ pub struct RunReport {
     /// Arguments of the commands with which the owner can add the missing work of the current
     /// phase. Empty if the project is complete or cancelled.
     pub missing: Vec<String>,
+    /// Open jobs of the current phase that no run will start again.
+    pub exhausted: Vec<String>,
+    /// Agent, phase and destinations of each job that asked for a host it may not reach.
+    pub refused: Vec<String>,
+}
+
+/// The right to run one project. Only one run per database can be active.
+pub struct RunLock {
+    project: String,
+    _file: File,
 }
 
 type Providers = BTreeMap<String, Box<dyn Provider>>;
@@ -155,6 +173,59 @@ fn missing_work(project: &str, state: &State) -> Vec<String> {
     commands
 }
 
+fn exhausted_jobs(state: &State) -> Vec<String> {
+    if state.cancelled {
+        return Vec::new();
+    }
+    let jobs = [Phase::Draft, Phase::Review].map(|phase| open_jobs(state, phase));
+    jobs.iter()
+        .flatten()
+        .filter(|job| attempts(state, job) >= MAX_ATTEMPTS)
+        .map(|job| {
+            let name = format!("{} {}", job.agent, phase_name(job.phase));
+            match &job.target {
+                Some(alias) => format!("{name} of {alias}"),
+                None => name,
+            }
+        })
+        .collect()
+}
+
+fn attempts(state: &State, job: &JobKey) -> u32 {
+    state.jobs.get(job).map_or(0, |job| job.attempts)
+}
+
+/// Egress as it enters the log.
+fn clean_egress(egress: Egress) -> Egress {
+    let clean = |names: Vec<String>, limit: usize| -> Vec<String> {
+        let printable = |name: String| {
+            let visible = name.chars().filter(char::is_ascii_graphic);
+            visible.take(MAX_HOST_CHARS).collect()
+        };
+        names.into_iter().take(limit).map(printable).collect()
+    };
+    let total = egress.contacted.len() + egress.refused.len() + egress.omitted;
+    // The proxy contacts no more hosts than this, so no contact is missing from the log.
+    let contacted = clean(egress.contacted, MAX_RECORDS);
+    let refused = clean(egress.refused, MAX_REFUSED);
+    Egress {
+        omitted: total - contacted.len() - refused.len(),
+        contacted,
+        refused,
+    }
+}
+
+fn refused_line(job: &JobKey, egress: &Egress) -> Option<String> {
+    let shown = egress.refused.iter().take(MAX_REFUSED_SHOWN);
+    let shown: Vec<_> = shown.map(String::as_str).collect();
+    let more = match egress.refused.len() - shown.len() {
+        0 => "",
+        _ => " and more, see the event log",
+    };
+    let (agent, phase) = (&job.agent, phase_name(job.phase));
+    (!shown.is_empty()).then(|| format!("{agent} {phase}: {}{more}", shown.join(", ")))
+}
+
 /// A failure as it enters the log.
 fn failure(message: &str) -> FailureReason {
     let clean = sanitize(message);
@@ -191,17 +262,62 @@ fn check_project(project: &str) -> Result<()> {
     Ok(())
 }
 
+fn artifacts_of(db: &Path) -> PathBuf {
+    let parent = db.parent().filter(|p| !p.as_os_str().is_empty());
+    parent.unwrap_or(Path::new(".")).join("artifacts")
+}
+
+/// Where `path` leads, even if its last parts do not exist yet.
+fn resolve(path: &Path) -> Result<PathBuf> {
+    let path = absolute(path)?;
+    for known in path.ancestors() {
+        if let Ok(real) = known.canonicalize() {
+            let rest = path.strip_prefix(known)?;
+            let plain = !rest.components().any(|part| part == Component::ParentDir);
+            ensure!(plain, "{} does not exist", path.display());
+            return Ok(real.join(rest));
+        }
+        // Creating the file would create the target, wherever that is.
+        ensure!(!known.is_symlink(), "{} is a broken link", known.display());
+    }
+    bail!("{} cannot be resolved", path.display())
+}
+
+/// Refuses a database that an agent could read, or that emptying a private home would delete.
+/// Nothing is created.
+pub fn check_location(db: &Path) -> Result<()> {
+    let open: Vec<_> = open_to_agents()
+        .into_iter()
+        .map(|path| path.canonicalize().unwrap_or(path))
+        .collect();
+    for path in [db.to_path_buf(), artifacts_of(db)] {
+        let real = resolve(&path)?;
+        if let Some(open) = open.iter().find(|open| real.starts_with(open)) {
+            bail!(
+                "{} is inside {}, which agents can read or change; use another --db path",
+                path.display(),
+                open.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Coordinator {
     pub fn open(db: &Path) -> Result<Self> {
+        check_location(db)?;
         let store = EventStore::open(db)?;
-        let parent = db
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let artifacts = ArtifactStore::new(artifacts_of(db), store.secret()?);
+        // Only this database's projects: another one in the same directory has its own secret.
+        for project in store.projects()? {
+            if check_project(&project).is_ok() {
+                artifacts.hide_names(&project)?;
+            }
+        }
         Ok(Self {
             db: db.to_path_buf(),
             store,
-            artifacts: ArtifactStore::new(parent.join("artifacts")),
+            artifacts,
         })
     }
 
@@ -343,8 +459,7 @@ impl Coordinator {
     pub fn planned_calls(&self, project: &str, providers: &Providers) -> Result<usize> {
         let state = self.state(project)?;
         let callable = |job: &JobKey| {
-            let attempts = state.jobs.get(job).map_or(0, |j| j.attempts);
-            providers.contains_key(&job.agent) && attempts < MAX_ATTEMPTS
+            providers.contains_key(&job.agent) && attempts(&state, job) < MAX_ATTEMPTS
         };
         let drafts = open_jobs(&state, Phase::Draft);
         let mut calls = drafts.iter().filter(|job| callable(job)).count();
@@ -365,14 +480,43 @@ impl Coordinator {
         Ok(missing_work(project, &self.state(project)?))
     }
 
+    /// Open jobs of the current phase that have no attempts left.
+    pub fn exhausted(&self, project: &str) -> Result<Vec<String>> {
+        Ok(exhausted_jobs(&self.state(project)?))
+    }
+
+    /// Needed before anything else that a run does, including starting a CLI to check it. Closes
+    /// the jobs that a dead process left running, also if the project is cancelled, which is then
+    /// refused.
+    pub fn lock_run(&self, project: &str) -> Result<RunLock> {
+        self.state(project)?;
+        let mut lock_path = self.db.clone().into_os_string();
+        lock_path.push(".lock");
+        let file = private_file().open(lock_path)?;
+        file.try_lock().context("another run is active")?;
+        // What agents can read may have changed since the database was opened.
+        check_location(&self.db)?;
+
+        // Holding the lock, any job still marked as running was left by a dead process.
+        for (job, _) in self.state(project)?.jobs.iter().filter(|(_, j)| j.running) {
+            self.end_job(project, job, FailureReason::Interrupted, None)?;
+        }
+        ensure!(!self.state(project)?.cancelled, "Project is cancelled");
+        Ok(RunLock {
+            project: project.to_owned(),
+            _file: file,
+        })
+    }
+
     /// Fills the open slots by calling the providers, one job at a time. Agents without a
     /// provider are skipped, and their work is reported as missing.
     pub fn run(
         &self,
-        project: &str,
+        lock: &RunLock,
         providers: &Providers,
         options: RunOptions,
     ) -> Result<RunReport> {
+        let project = lock.project.as_str();
         let fake = self.state(project)?.fake;
         for (agent, provider) in providers {
             ensure!(
@@ -381,17 +525,6 @@ impl Coordinator {
                  and real projects only real ones"
             );
         }
-        let mut lock_path = self.db.clone().into_os_string();
-        lock_path.push(".lock");
-        let lock = private_file().open(lock_path)?;
-        lock.try_lock().context("another run is active")?;
-
-        // Holding the lock, any job still marked as running was left by a dead process.
-        for (job, _) in self.state(project)?.jobs.iter().filter(|(_, j)| j.running) {
-            self.end_job(project, job, FailureReason::Interrupted)?;
-        }
-        ensure!(!self.state(project)?.cancelled, "Project is cancelled");
-
         let mut report = RunReport::default();
         let mut calls = 0;
         for phase in [Phase::Draft, Phase::Review] {
@@ -411,6 +544,7 @@ impl Coordinator {
         let state = self.state(project)?;
         report.complete = state.reviews_complete();
         report.missing = missing_work(project, &state);
+        report.exhausted = exhausted_jobs(&state);
         Ok(report)
     }
 
@@ -426,10 +560,9 @@ impl Coordinator {
     ) -> Result<()> {
         for _ in 0..options.attempts_per_run {
             let state = self.state(project)?;
-            let attempts = state.jobs.get(&job).map_or(0, |j| j.attempts);
             let limited = options.max_calls.is_some_and(|max| *calls >= max);
             let stopped = state.cancelled || interrupted() || limited;
-            if stopped || state.filled(&job) || attempts >= MAX_ATTEMPTS {
+            if stopped || state.filled(&job) || attempts(&state, &job) >= MAX_ATTEMPTS {
                 return Ok(());
             }
             let request = Request {
@@ -447,7 +580,10 @@ impl Coordinator {
             }
             *calls += 1;
             (options.on_start)(&job.agent, job.phase);
-            let outcome = self.call(project, provider, &request, options.timeout)?;
+            let (outcome, egress) = self.call(project, provider, &request, options.timeout)?;
+            let egress = egress.map(clean_egress);
+            let refused = egress.as_ref().and_then(|e| refused_line(&job, e));
+            report.refused.extend(refused);
             let limit = provider
                 .capabilities()
                 .max_output_bytes
@@ -455,7 +591,7 @@ impl Coordinator {
             let failure = match outcome {
                 Ok(output) if output.len() > limit => Some(FailureReason::Oversized),
                 Ok(output) => self
-                    .complete(project, &job, &output)
+                    .complete(project, &job, &output, egress.clone())
                     .err()
                     .map(|error| failure(&format!("{error:#}"))),
                 Err(ProviderError::Timeout) => Some(FailureReason::Timeout),
@@ -468,7 +604,7 @@ impl Coordinator {
                 Some(reason) => {
                     let phase = phase_name(job.phase);
                     let line = format!("{} {phase}: {}", job.agent, category(&reason));
-                    if !self.end_job(project, &job, reason)? {
+                    if !self.end_job(project, &job, reason, egress)? {
                         report.failed += 1;
                         report.failures.push(line);
                     }
@@ -506,10 +642,10 @@ impl Coordinator {
         provider: &dyn Provider,
         request: &Request,
         timeout: Duration,
-    ) -> Result<Result<String, ProviderError>> {
+    ) -> Result<(Result<String, ProviderError>, Option<Egress>)> {
         let token = CancelToken::default();
         thread::scope(|scope| {
-            let worker = scope.spawn(|| provider.run(request, timeout, &token));
+            let worker = scope.spawn(|| provider.run_recorded(request, timeout, &token));
             while !worker.is_finished() {
                 match self.state(project) {
                     Ok(state) if !state.cancelled && !interrupted() => {}
@@ -528,7 +664,13 @@ impl Coordinator {
     }
 
     /// Records the output and the job's success in one transaction.
-    fn complete(&self, project: &str, job: &JobKey, output: &str) -> Result<()> {
+    fn complete(
+        &self,
+        project: &str,
+        job: &JobKey,
+        output: &str,
+        egress: Option<Egress>,
+    ) -> Result<()> {
         let output = &sanitize(output);
         ensure!(!output.trim().is_empty(), "Output is empty");
         let artifact = self.artifacts.put(project, output)?;
@@ -551,20 +693,29 @@ impl Coordinator {
             };
             let mut events = decide(Some(&state), submission)?;
             state = replay(&[log, events.as_slice()].concat())?.context("Unknown project")?;
-            events.extend(decide(Some(&state), Command::SucceedJob(job.clone()))?);
+            events.extend(decide(
+                Some(&state),
+                Command::SucceedJob(job.clone(), egress),
+            )?);
             Ok(events)
         })?;
         Ok(())
     }
 
     /// Closes a running job without a result. Returns true if it was cancelled, not failed.
-    fn end_job(&self, project: &str, job: &JobKey, reason: FailureReason) -> Result<bool> {
+    fn end_job(
+        &self,
+        project: &str,
+        job: &JobKey,
+        reason: FailureReason,
+        egress: Option<Egress>,
+    ) -> Result<bool> {
         let events = self.store.execute(project, COORDINATOR, |log| {
             let state = replay(log)?.context("Unknown project")?;
             let command = if state.cancelled {
-                Command::CancelJob(job.clone())
+                Command::CancelJob(job.clone(), egress)
             } else {
-                Command::FailJob(job.clone(), reason)
+                Command::FailJob(job.clone(), reason, egress)
             };
             decide(Some(&state), command)
         })?;
@@ -747,6 +898,63 @@ mod tests {
         assert!(c.verify(&p).is_err());
     }
 
+    /// Files and tables as the version before this one left them.
+    #[test]
+    fn old_artifact_names_are_replaced() {
+        let (c, db) = coordinator();
+        let p = drafted(&c);
+        let directory = artifacts_of(&db).join(&p);
+        for draft in c.state(&p).unwrap().drafts.values() {
+            let body = c.artifacts.get(&p, &draft.artifact).unwrap();
+            std::fs::write(directory.join(&draft.artifact.hash), body).unwrap();
+        }
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        drop(c);
+        let old = rusqlite::Connection::open(&db).unwrap();
+        old.execute_batch("DROP TABLE secret").unwrap();
+
+        // It shares the directory for artifacts, so it must leave the other's files alone.
+        let neighbour = Coordinator::open(&db.with_file_name("other.sqlite")).unwrap();
+        let q = drafted(&neighbour);
+        let c = Coordinator::open(&db).unwrap();
+        c.verify(&p).unwrap();
+        neighbour.verify(&q).unwrap();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 3);
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            assert_eq!(entry.unwrap().path().extension().unwrap(), "artifact");
+        }
+        review_all(&c, &p);
+        Coordinator::open(&db).unwrap().verify(&p).unwrap();
+    }
+
+    #[test]
+    fn egress_is_bounded_and_clean() {
+        let egress = clean_egress(Egress {
+            contacted: vec!["a\u{1b}[2J\n\u{202e} b".into(), "x".repeat(5000)],
+            refused: (0..150).map(|n| format!("h{n}.example:80")).collect(),
+            omitted: 1,
+        });
+        assert_eq!(egress.contacted[0], "a[2Jb");
+        assert_eq!(egress.contacted[1].len(), MAX_HOST_CHARS);
+        assert_eq!((egress.refused.len(), egress.omitted), (MAX_REFUSED, 51));
+        let job = JobKey {
+            phase: Phase::Review,
+            agent: "codex".into(),
+            target: Some("alias".into()),
+        };
+        assert_eq!(
+            refused_line(&job, &egress).unwrap(),
+            "codex review: h0.example:80, h1.example:80, h2.example:80, h3.example:80, \
+             h4.example:80 and more, see the event log"
+        );
+        assert_eq!(refused_line(&job, &Egress::default()), None);
+    }
+
     #[test]
     fn non_uuid_project_is_unknown() {
         let (c, db) = coordinator();
@@ -790,8 +998,16 @@ mod tests {
     }
 
     fn run(c: &Coordinator, project: &str, providers: &Providers) -> RunReport {
-        c.run(project, providers, options(200, MAX_ATTEMPTS))
-            .unwrap()
+        try_run(c, project, providers, options(200, MAX_ATTEMPTS)).unwrap()
+    }
+
+    fn try_run(
+        c: &Coordinator,
+        project: &str,
+        providers: &Providers,
+        options: RunOptions,
+    ) -> Result<RunReport> {
+        c.run(&c.lock_run(project)?, providers, options)
     }
 
     fn options(milliseconds: u64, attempts_per_run: u32) -> RunOptions {
@@ -879,7 +1095,7 @@ mod tests {
     }
 
     fn run_real(c: &Coordinator, project: &str, providers: &Providers) -> RunReport {
-        c.run(project, providers, options(1000, 1)).unwrap()
+        try_run(c, project, providers, options(1000, 1)).unwrap()
     }
 
     fn started(c: &Coordinator, project: &str) -> Vec<JobKey> {
@@ -904,7 +1120,7 @@ mod tests {
                 std::mem::swap(&mut providers, &mut other);
             }
             providers.insert("codex".into(), other.remove("codex").unwrap());
-            let error = c.run(&p, &providers, options(1000, 1)).unwrap_err();
+            let error = try_run(&c, &p, &providers, options(1000, 1)).unwrap_err();
             assert!(error.to_string().contains("codex"), "{error}");
             assert_eq!(c.store.load(&p).unwrap().len(), 1);
         }
@@ -1034,7 +1250,7 @@ mod tests {
                 max_calls: Some(planned),
                 ..options(1000, 1)
             };
-            let report = c.run(&p, &providers, options).unwrap();
+            let report = try_run(&c, &p, &providers, options).unwrap();
             assert_eq!((report.succeeded, report.complete), (planned, false));
             assert_eq!(started(&c, &p).len(), total);
             assert_eq!(report.missing[0].split(' ').next(), Some("review-packet"));
@@ -1049,7 +1265,7 @@ mod tests {
             max_calls: Some(2),
             ..options(1000, 3)
         };
-        let report = c.run(&p, &scripted(&AGENTS, broken), options).unwrap();
+        let report = try_run(&c, &p, &scripted(&AGENTS, broken), options).unwrap();
         assert_eq!(report.failed, 2);
         assert_eq!(started(&c, &p).len(), 2);
     }
@@ -1226,7 +1442,7 @@ mod tests {
             other.cancel(&project).unwrap();
         });
         let providers = fakes(|| FakeBehavior::Hang);
-        c.run(&p, &providers, options(30_000, 1)).unwrap();
+        try_run(&c, &p, &providers, options(30_000, 1)).unwrap();
         canceller.join().unwrap();
         let log = c.store.load(&p).unwrap();
         assert!(matches!(log.last(), Some(Event::JobCancelled { .. })));
@@ -1283,7 +1499,7 @@ mod tests {
         let file = std::fs::File::create(lock).unwrap();
         file.try_lock().unwrap();
         let providers = fakes(|| FakeBehavior::Succeed);
-        let error = c.run(&p, &providers, options(1000, 1)).err().unwrap();
+        let error = try_run(&c, &p, &providers, options(1000, 1)).err().unwrap();
         assert!(error.to_string().contains("another run is active"));
     }
 

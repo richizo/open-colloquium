@@ -1,4 +1,8 @@
-//! Content-addressed artifact files.
+//! Draft and review files, verified by their hash.
+//!
+//! A confined agent cannot read these files, but it can ask when any path changed. It knows the
+//! text that it reviews, so a name derived from the text alone would tell it when that text was
+//! stored, and with that who wrote it. The names therefore also depend on a secret.
 
 use crate::protocol::ArtifactRef;
 use crate::store::{create_private_dir, private_file};
@@ -6,7 +10,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::PathBuf,
 };
 use uuid::Uuid;
@@ -15,6 +19,7 @@ pub const MAX_ARTIFACT_BYTES: usize = 1_048_576;
 
 pub struct ArtifactStore {
     root: PathBuf,
+    secret: String,
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -25,9 +30,42 @@ fn hash_of(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
+fn is_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl ArtifactStore {
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
+    /// `secret` must be the same for all uses of the same files.
+    pub fn new(root: PathBuf, secret: String) -> Self {
+        Self { root, secret }
+    }
+
+    fn file_name(&self, hash: &str) -> String {
+        hash_of(format!("{}:{hash}", self.secret).as_bytes()) + ".artifact"
+    }
+
+    /// Renames files that an earlier version named after their hash.
+    pub fn hide_names(&self, project: &str) -> Result<()> {
+        let directory = self.directory(project)?;
+        let entries = match fs::read_dir(&directory) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let Some(hash) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_hash(&hash) {
+                continue;
+            }
+            match fs::rename(entry.path(), directory.join(self.file_name(&hash))) {
+                // Another process was faster.
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+        Ok(())
     }
 
     // The project ID becomes a path component, so only canonical UUIDs are accepted.
@@ -51,7 +89,7 @@ impl ArtifactStore {
         let mut file = private_file().open(&temporary)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
-        fs::rename(&temporary, directory.join(&hash))?;
+        fs::rename(&temporary, directory.join(self.file_name(&hash)))?;
         #[cfg(unix)]
         fs::File::open(&directory)?.sync_all()?;
         Ok(ArtifactRef {
@@ -62,12 +100,9 @@ impl ArtifactStore {
 
     pub fn get(&self, project: &str, artifact: &ArtifactRef) -> Result<String> {
         let directory = self.directory(project)?;
-        ensure!(
-            artifact.hash.len() == 64 && artifact.hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Invalid artifact hash"
-        );
+        ensure!(is_hash(&artifact.hash), "Invalid artifact hash");
         let mut bytes = Vec::new();
-        fs::File::open(directory.join(&artifact.hash))
+        fs::File::open(directory.join(self.file_name(&artifact.hash)))
             .with_context(|| format!("Missing artifact {}", artifact.hash))?
             .take(MAX_ARTIFACT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
@@ -98,7 +133,7 @@ mod tests {
     fn store() -> (ArtifactStore, PathBuf, String) {
         let root = temp_dir();
         (
-            ArtifactStore::new(root.clone()),
+            ArtifactStore::new(root.clone(), "secret".into()),
             root,
             Uuid::new_v4().to_string(),
         )
@@ -122,6 +157,22 @@ mod tests {
     }
 
     #[test]
+    fn names_depend_on_the_secret() {
+        let (store, root, project) = store();
+        let artifact = store.put(&project, "body").unwrap();
+        let name = |dir: &PathBuf| {
+            let entry = fs::read_dir(dir).unwrap().next().unwrap().unwrap();
+            entry.file_name().into_string().unwrap()
+        };
+        let other = temp_dir();
+        let second = ArtifactStore::new(other.clone(), "another".into());
+        second.put(&project, "body").unwrap();
+        let (a, b) = (name(&root.join(&project)), name(&other.join(&project)));
+        assert_ne!(a, b);
+        assert!(!a.contains(&artifact.hash) && !b.contains(&artifact.hash));
+    }
+
+    #[test]
     fn oversized_body_rejected() {
         let (store, root, project) = store();
         assert!(store
@@ -134,7 +185,11 @@ mod tests {
     fn tampered_file_rejected() {
         let (store, root, project) = store();
         let artifact = store.put(&project, "body").unwrap();
-        fs::write(root.join(&project).join(&artifact.hash), "evil").unwrap();
+        fs::write(
+            root.join(&project).join(store.file_name(&artifact.hash)),
+            "evil",
+        )
+        .unwrap();
         assert!(store.get(&project, &artifact).is_err());
     }
 
@@ -154,7 +209,10 @@ mod tests {
         let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(root.clone()), 0o700);
         assert_eq!(mode(root.join(&project)), 0o700);
-        assert_eq!(mode(root.join(&project).join(&artifact.hash)), 0o600);
+        assert_eq!(
+            mode(root.join(&project).join(store.file_name(&artifact.hash))),
+            0o600
+        );
     }
 
     #[test]

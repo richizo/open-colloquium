@@ -23,7 +23,8 @@ flowchart TD
 
 - protocol: events, replay and decisions; no I/O
 - store: hash-chained, append-only SQLite event log
-- artifacts: content-addressed draft and review files
+- artifacts: draft and review files, verified by hash, with names that agents
+  cannot predict
 - adapters: provider trait, cancellation, the fake provider and the agent CLIs
   - cli: how each CLI is found, checked, confined and called; `doctor` uses it
   - sandbox, seccomp: Landlock rules and the system call filter
@@ -34,19 +35,21 @@ flowchart TD
 
 ## Real runs
 
-`run` checks every CLI, announces the largest number of calls and needs
-`--confirm-model-calls`. It then runs one job at a time. For each job it:
+`run` takes the lock that allows one run per database and closes jobs that a dead
+coordinator left running. It then checks every CLI, announces the largest number of calls and needs
+`--confirm-model-calls`. After that it runs one job at a time. For each job it:
 
 1. records `JobStarted` with the provider name and CLI version;
 2. locks and empties the CLI's private home, and confirms a subscription login;
 3. starts a proxy for this job and the CLI in the sandbox, with the prompt on
    standard input;
-4. stores the output as a draft or review, or records a failure category.
+4. stores the output as a draft or review, or records a failure category, together
+   with the hosts that the proxy contacted and refused.
 
 A job without a usable CLI is skipped. If that leaves a barrier incomplete, the
 run stops there and lists the commands for the missing work. A job that a dead
-coordinator left running is recorded as interrupted by the next run and keeps its
-used attempt.
+coordinator left running is recorded as interrupted by the next run, or as
+cancelled in a cancelled project, and keeps its used attempt.
 
 Antigravity is disabled
 ([#4](https://github.com/richizo/open-colloquium/issues/4)). The reasons for this

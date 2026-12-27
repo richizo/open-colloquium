@@ -6,7 +6,6 @@ mod support;
 use open_colloquium::{
     adapters::{
         cli::{diagnose, provider, CliSpec, Diagnosis, SPECS},
-        sandbox::supported,
         CancelToken, Provider, ProviderError, Request,
     },
     protocol::Phase,
@@ -15,18 +14,17 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use support::{Lab, CLAUDE_OK, CODEX_OK};
 
 macro_rules! require_sandbox {
     () => {
-        if let Err(error) = supported() {
-            eprintln!("skipped: {error:#}");
+        if !support::requirement::sandbox_available() {
             return;
         }
     };
@@ -348,6 +346,39 @@ fn reviews_reach_only_provider_hosts() {
         assert_eq!(status(Phase::Review), "HTTP/1.1 403");
         assert_eq!(status(Phase::Draft), "HTTP/1.1 502");
     }
+}
+
+/// Otherwise a reviewer could compare when the other CLIs ran last.
+#[test]
+fn other_agents_last_use_is_hidden() {
+    require_sandbox!();
+    let lab = Lab::new();
+    lab.install("claude", &CLAUDE_OK);
+    lab.install("codex", &CODEX_OK);
+    call(ready(&lab, "codex").as_ref(), Phase::Draft).unwrap();
+    let provider = ready(&lab, "claude");
+    let home = lab.home("codex");
+    let traces = [
+        home.with_extension("lock"),
+        home.join("auth.json"),
+        home.clone(),
+    ];
+    thread::sleep(Duration::from_millis(50));
+    let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    // File times come from a coarser clock.
+    let before = (before - Duration::from_millis(20)).as_nanos() as i128;
+    call(provider.as_ref(), Phase::Review).unwrap();
+    for path in traces {
+        let metadata = fs::metadata(&path).unwrap();
+        for (seconds, nanos) in [
+            (metadata.mtime(), metadata.mtime_nsec()),
+            (metadata.ctime(), metadata.ctime_nsec()),
+        ] {
+            let time = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+            assert!(time >= before, "{}", path.display());
+        }
+    }
+    assert_eq!(fs::read_to_string(home.join("auth.json")).unwrap(), "login");
 }
 
 #[test]

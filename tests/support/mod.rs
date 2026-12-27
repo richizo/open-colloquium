@@ -1,5 +1,7 @@
 //! Temporary `PATH` and private homes with stub CLIs. Nothing of the owner's is used.
 
+pub mod requirement;
+
 use std::{
     env, fs,
     os::unix::fs::{symlink, DirBuilderExt},

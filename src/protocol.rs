@@ -27,6 +27,17 @@ pub struct ProviderInfo {
     pub version: String,
 }
 
+/// Where a job's proxy was asked to connect. The agent chose these names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Egress {
+    /// Hosts to which a connection was attempted.
+    pub contacted: Vec<String>,
+    /// `host:port` destinations that were refused or did not resolve.
+    pub refused: Vec<String>,
+    /// How many known names do not fit in the two lists.
+    pub omitted: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRef {
     pub hash: String,
@@ -67,15 +78,23 @@ pub enum Event {
         #[serde(default)]
         provider: Option<ProviderInfo>,
     },
+    // `egress` is absent if it is not known: in older logs, for a job that a dead coordinator left
+    // running and for a provider without a proxy.
     JobSucceeded {
         job: JobKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        egress: Option<Egress>,
     },
     JobFailed {
         job: JobKey,
         reason: FailureReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        egress: Option<Egress>,
     },
     JobCancelled {
         job: JobKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        egress: Option<Egress>,
     },
     ProjectCancelled,
 }
@@ -96,9 +115,9 @@ pub enum Command {
         artifact: ArtifactRef,
     },
     StartJob(JobKey, Option<ProviderInfo>),
-    SucceedJob(JobKey),
-    FailJob(JobKey, FailureReason),
-    CancelJob(JobKey),
+    SucceedJob(JobKey, Option<Egress>),
+    FailJob(JobKey, FailureReason, Option<Egress>),
+    CancelJob(JobKey, Option<Egress>),
     Cancel,
 }
 
@@ -164,12 +183,12 @@ impl State {
                 state.attempts += 1;
                 state.running = true;
             }
-            Event::JobSucceeded { job } => {
+            Event::JobSucceeded { job, .. } => {
                 let state = self.jobs.entry(job.clone()).or_default();
                 state.running = false;
                 state.succeeded = true;
             }
-            Event::JobFailed { job, .. } | Event::JobCancelled { job } => {
+            Event::JobFailed { job, .. } | Event::JobCancelled { job, .. } => {
                 self.jobs.entry(job.clone()).or_default().running = false;
             }
             Event::ProjectCancelled => self.cancelled = true,
@@ -249,7 +268,7 @@ pub fn decide(state: Option<&State>, command: Command) -> Result<Vec<Event>> {
     }
     let state = state.context("Unknown project")?;
     // Cancelling a running job is the only thing a cancelled project still accepts.
-    if state.cancelled && !matches!(command, Command::CancelJob(_)) {
+    if state.cancelled && !matches!(command, Command::CancelJob(..)) {
         bail!("Project is cancelled");
     }
     let events = match command {
@@ -303,17 +322,21 @@ pub fn decide(state: Option<&State>, command: Command) -> Result<Vec<Event>> {
             state.check_job(&job)?;
             vec![Event::JobStarted { job, provider }]
         }
-        Command::SucceedJob(job) => {
+        Command::SucceedJob(job, egress) => {
             ensure!(state.running(&job), "Job is not running");
-            vec![Event::JobSucceeded { job }]
+            vec![Event::JobSucceeded { job, egress }]
         }
-        Command::FailJob(job, reason) => {
+        Command::FailJob(job, reason, egress) => {
             ensure!(state.running(&job), "Job is not running");
-            vec![Event::JobFailed { job, reason }]
+            vec![Event::JobFailed {
+                job,
+                reason,
+                egress,
+            }]
         }
-        Command::CancelJob(job) => {
+        Command::CancelJob(job, egress) => {
             ensure!(state.running(&job), "Job is not running");
-            vec![Event::JobCancelled { job }]
+            vec![Event::JobCancelled { job, egress }]
         }
         Command::Cancel => vec![Event::ProjectCancelled],
     };
@@ -450,7 +473,7 @@ mod tests {
             apply(&mut log, Command::StartJob(job("claude"), None)).unwrap();
             apply(
                 &mut log,
-                Command::FailJob(job("claude"), FailureReason::Timeout),
+                Command::FailJob(job("claude"), FailureReason::Timeout, None),
             )
             .unwrap();
         }
@@ -462,7 +485,7 @@ mod tests {
         let mut log = project();
         apply(&mut log, Command::StartJob(job("claude"), None)).unwrap();
         assert!(apply(&mut log, Command::StartJob(job("claude"), None)).is_err());
-        apply(&mut log, Command::SucceedJob(job("claude"))).unwrap();
+        apply(&mut log, Command::SucceedJob(job("claude"), None)).unwrap();
         assert!(apply(&mut log, Command::StartJob(job("claude"), None)).is_err());
     }
 
@@ -474,12 +497,12 @@ mod tests {
         for command in [
             draft("claude"),
             Command::StartJob(job("codex"), None),
-            Command::SucceedJob(job("claude")),
+            Command::SucceedJob(job("claude"), None),
             Command::Cancel,
         ] {
             assert_eq!(error(&mut log, command), "Project is cancelled");
         }
-        apply(&mut log, Command::CancelJob(job("claude"))).unwrap();
+        apply(&mut log, Command::CancelJob(job("claude"), None)).unwrap();
     }
 
     fn review_job(reviewer: &str, author: &str) -> JobKey {
@@ -559,6 +582,44 @@ mod tests {
                 provider: Some(provider),
             }]
         );
+    }
+
+    #[test]
+    fn old_job_ends_still_load_and_keep_their_form() {
+        let job = r#""job":{"phase":"Draft","agent":"claude","target":null}"#;
+        for json in [
+            format!(r#"{{"kind":"JobSucceeded",{job}}}"#),
+            format!(r#"{{"kind":"JobFailed",{job},"reason":"Timeout"}}"#),
+            format!(r#"{{"kind":"JobCancelled",{job}}}"#),
+        ] {
+            let event: Event = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn job_ends_record_egress() {
+        let egress = Some(Egress {
+            contacted: vec!["a.example".into()],
+            refused: vec!["b.example:80".into()],
+            omitted: 1,
+        });
+        for command in [
+            Command::SucceedJob(job("claude"), egress.clone()),
+            Command::FailJob(job("claude"), FailureReason::Timeout, egress.clone()),
+            Command::CancelJob(job("claude"), egress.clone()),
+        ] {
+            let mut log = project();
+            apply(&mut log, start(job("claude"))).unwrap();
+            let events = apply(&mut log, command).unwrap();
+            let (Event::JobSucceeded { egress: seen, .. }
+            | Event::JobFailed { egress: seen, .. }
+            | Event::JobCancelled { egress: seen, .. }) = &events[0]
+            else {
+                panic!("{events:?}");
+            };
+            assert_eq!(*seen, egress);
+        }
     }
 
     #[test]

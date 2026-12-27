@@ -121,6 +121,7 @@ fn answer<'a>(args: &[&str], get: &impl Fn(&str) -> &'a str) {
         child.arg("orphan").stdin(Stdio::null());
         child.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     }
+    let status = (!connect.is_empty()).then(|| proxy_status(connect));
     if !get("hang").is_empty() {
         fs::write(format!("{home}/started"), "x").unwrap();
         thread::sleep(Duration::from_secs(60));
@@ -141,8 +142,8 @@ fn answer<'a>(args: &[&str], get: &impl Fn(&str) -> &'a str) {
     if !read.is_empty() {
         println!("read {}", fs::read_to_string(read).unwrap_or("denied".into()));
     }
-    if !connect.is_empty() {
-        println!("proxy {}", proxy_status(connect));
+    if let Some(status) = status {
+        println!("proxy {status}");
     }
     let mut prompt = String::new();
     io::stdin().read_to_string(&mut prompt).unwrap();

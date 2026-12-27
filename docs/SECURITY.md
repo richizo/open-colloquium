@@ -40,16 +40,26 @@ If the kernel cannot enforce all of the following, real providers do not run.
   `/etc` and its own installation. It can write to its private home, an empty
   scratch directory for the job and `/dev/null`. It can execute only its binary or
   package and the dynamic loader. The database, artifacts and other CLIs' homes
-  are not listed, so their contents are unreadable.
+  are not listed, so their contents are unreadable. A database inside a listed
+  path or next to the private homes is refused.
+- **File names and times.** Landlock does not hide metadata. Artifact names depend
+  on a secret in the database, so a reviewer cannot find a draft's file, and its
+  time, from the draft's text. Before each job the times of all private homes,
+  their lock files and logins are renewed, so they do not show which CLI worked
+  when.
 - **Network (Landlock and seccomp).** It can connect to one TCP port, that of the
   job's proxy, and cannot listen. Other sockets are denied, except connected local
   stream pairs.
 - **System calls (seccomp).** Access to other processes, shared kernel objects,
   namespaces, mounts and io_uring is denied.
 - **Proxy.** It accepts only CONNECT to port 443, resolves names itself and refuses
-  non-public addresses. Drafts may reach any public host. Reviews may reach only
-  `api.anthropic.com` (Claude Code), or `chatgpt.com` and `auth.openai.com`
-  (Codex).
+  non-public addresses. Drafts may reach any public host. Through the proxy,
+  reviews may reach only `api.anthropic.com` (Claude Code), or `chatgpt.com` and
+  `auth.openai.com` (Codex).
+- **Egress record.** The event that ends a job holds the hosts that the proxy
+  contacted and refused, and `run` prints the refused ones. Names are cleaned and
+  the lists are bounded. Connections that bypass the proxy (see below) are not
+  recorded, nor are those of a job whose coordinator was killed.
 - **Process.** The CLI is started directly, not through a shell, with a cleared
   environment, so API keys in your shell do not reach it. Its process group is
   killed on timeout or cancel. Error output is never recorded.
@@ -65,16 +75,30 @@ A hijacked CLI, for example through a prompt injection in a web page or a draft:
 
 - can leak its own login token and its prompt. In drafts it can send them to any
   public site; in reviews, to the provider's hosts.
+- can use that login for anything the provider allows, also in reviews: read
+  account data, such as past conversations; change state on the provider's
+  servers, which can outlast the job and reach later ones; and spend quota beyond
+  the announced calls, which count CLI starts only. A stolen token works outside
+  the sandbox until you revoke it. Use a dedicated account that holds nothing
+  else.
 - can reach any address that listens on the job's proxy port, including an outside
   server, because Landlock does not restrict the address. This bypasses the proxy's
   host rules, also in reviews.
 - can run other code through the dynamic loader or a memory file. That code stays
   confined.
-- can see metadata of any path that you can reach, such as existence, size and
-  times, and which processes exist, with their command lines.
+- can see metadata of any path that you can reach and that it can name, such as
+  existence, size and times. A file of yours with a guessable name, for example a
+  saved draft named after an agent, can reveal an author by its size.
+- can see which processes exist, with their command lines, and which files change
+  in a directory that it can name. During a run, do not run `submit`, `review`,
+  `review-packet` or `verify`, or any command with a secret in its arguments.
 - can change the mode and times of files that it may only read, and hold locks on
-  them, as far as your user's permissions allow.
-- can pass data to later jobs in the login file's content, size, mode and times.
+  them, as far as your user's permissions allow. For files that you own, such as a
+  CLI's package in your home directory, these changes persist and can pass data to
+  later jobs.
+- can pass data to later jobs in the login file's content, size and mode.
+- can see when a login file was created, which shows when another CLI last replaced
+  its login. That time cannot be renewed.
 - can use processor time, memory, disk space and processes without a limit other
   than the job timeout.
 - can outlive a coordinator that is killed, still confined. The private home stays

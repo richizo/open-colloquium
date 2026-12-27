@@ -7,14 +7,14 @@ use open_colloquium::{
         sandbox, FakeBehavior, FakeProvider, Provider,
     },
     artifacts::MAX_ARTIFACT_BYTES,
-    coordinator::{phase_name, sanitize, Coordinator, RunOptions, RunReport},
+    coordinator::{check_location, phase_name, sanitize, Coordinator, RunOptions, RunReport},
     protocol::{AGENTS, MAX_ATTEMPTS},
 };
 use std::{
     collections::BTreeMap,
     env,
     fs::File,
-    io::Read,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -22,6 +22,14 @@ use std::{
 const DEFAULT_DB: &str = ".council/state.sqlite";
 const FAKE_TIMEOUT: u64 = 30;
 const REAL_TIMEOUT: u64 = 600;
+
+/// Prints a line. Unlike `println!`, it does not panic if nobody reads the output any more: that
+/// would stop a run whose calls are already paid for.
+macro_rules! say {
+    ($($text:tt)*) => {{
+        let _ = writeln!(io::stdout(), $($text)*);
+    }};
+}
 
 type Providers = BTreeMap<String, Box<dyn Provider>>;
 
@@ -141,7 +149,7 @@ fn real_providers(allow_unverified: bool) -> Result<Providers> {
             Ok(provider) => {
                 providers.insert(spec.agent.to_owned(), provider);
             }
-            Err(problem) => println!("Not used: {}", one_line(&problem)),
+            Err(problem) => say!("Not used: {}", one_line(&problem)),
         }
     }
     Ok(providers)
@@ -149,8 +157,8 @@ fn real_providers(allow_unverified: bool) -> Result<Providers> {
 
 fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()> {
     install_interrupt_handler();
-    // Refuses an unknown or cancelled project before any CLI is started.
-    c.pending_calls(project)?;
+    // Refuses an unknown, cancelled or busy project before any CLI is started.
+    let lock = c.lock_run(project)?;
     let fake = c.is_fake(project)?;
     let providers = match fake {
         true => fake_providers(),
@@ -162,7 +170,14 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
     if !fake {
         let calls = c.planned_calls(project, &providers)?;
         let open = c.pending_calls(project)?;
-        println!("This run makes up to {calls} model calls. Open drafts and reviews: {open}");
+        let calls_text = match calls {
+            0 => "no".into(),
+            _ => format!("up to {calls}"),
+        };
+        say!("This run makes {calls_text} model calls. Open drafts and reviews: {open}");
+        if !flags.confirm_model_calls && calls > 0 {
+            print_exhausted(&c.exhausted(project)?);
+        }
         confirmed = flags.confirm_model_calls;
         max_calls = Some(calls);
         ensure!(
@@ -179,22 +194,27 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
             timeout: Duration::from_secs(flags.timeout.unwrap_or(timeout)),
             attempts_per_run,
             max_calls,
-            on_start: |agent, phase| println!("Started: {agent} {}", phase_name(phase)),
+            on_start: |agent, phase| say!("Started: {agent} {}", phase_name(phase)),
         };
-        c.run(project, &providers, options)?
+        c.run(&lock, &providers, options)?
     } else {
         RunReport {
             complete: c.pending_calls(project)? == 0,
             missing: c.missing(project)?,
+            exhausted: c.exhausted(project)?,
             ..RunReport::default()
         }
     };
-    println!(
+    say!(
         "Jobs: {} succeeded, {} failed",
-        report.succeeded, report.failed
+        report.succeeded,
+        report.failed
     );
     for failure in &report.failures {
-        println!("Failed: {failure}");
+        say!("Failed: {failure}");
+    }
+    for refused in &report.refused {
+        say!("Refused: {refused}");
     }
     if report.complete {
         return Ok(());
@@ -204,10 +224,20 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
         "Run did not complete: the project was cancelled"
     );
     if interrupted() {
-        println!("Stopped by a signal.");
+        say!("Stopped by a signal.");
     }
+    print_exhausted(&report.exhausted);
     print_missing(db, project, flags, &report.missing);
     bail!("Run did not complete: some work is missing")
+}
+
+fn print_exhausted(jobs: &[String]) {
+    for job in jobs {
+        say!(
+            "No attempts left: {job}. `run` does not try it again; add the work with `submit` or \
+             `review`."
+        );
+    }
 }
 
 fn print_missing(db: &Path, project: &str, flags: &RunFlags, missing: &[String]) {
@@ -216,12 +246,12 @@ fn print_missing(db: &Path, project: &str, flags: &RunFlags, missing: &[String])
     if db != Path::new(DEFAULT_DB) {
         prefix += &format!(" --db {}", argument(&db.display().to_string()));
     }
-    println!(
+    say!(
         "\nMissing work. `prompt` and `review-packet` print what to give to the agent. Save its \
          answer in a file and add it with `submit` or `review`:"
     );
     for command in missing {
-        println!("  {prefix} {command}");
+        say!("  {prefix} {command}");
     }
     let mut again = format!("run {project}");
     if flags.allow_unverified_version {
@@ -230,10 +260,10 @@ fn print_missing(db: &Path, project: &str, flags: &RunFlags, missing: &[String])
     if let Some(timeout) = flags.timeout {
         again += &format!(" --timeout {timeout}");
     }
-    println!(
+    say!(
         "\nThen continue with the command below. In a real project it shows the number of model \
-         calls and asks for confirmation. Failed jobs are retried, up to {MAX_ATTEMPTS} attempts \
-         each over all runs:\n  {prefix} {again}"
+         calls and asks for confirmation. A failed job is tried again until it has had \
+         {MAX_ATTEMPTS} attempts over all runs:\n  {prefix} {again}"
     );
 }
 
@@ -293,6 +323,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     // Checked before the database is opened, which would create it.
     if matches!(cli.command, Command::Doctor) {
+        // The checks empty the private homes, which would delete a database there.
+        if cli.db.exists() {
+            check_location(&cli.db)?;
+        }
         return doctor();
     }
     let c = Coordinator::open(&cli.db)?;

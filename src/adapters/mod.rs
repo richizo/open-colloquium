@@ -13,7 +13,7 @@ mod tree;
 
 pub use fake::{FakeBehavior, FakeProvider};
 
-use crate::protocol::{Phase, ProviderInfo};
+use crate::protocol::{Egress, Phase, ProviderInfo};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -67,4 +67,14 @@ pub trait Provider: Send + Sync {
         timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<String, ProviderError>;
+
+    /// Like `run`, and also says where the call connected to, if that is known.
+    fn run_recorded(
+        &self,
+        request: &Request,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> (Result<String, ProviderError>, Option<Egress>) {
+        (self.run(request, timeout, cancel), None)
+    }
 }

@@ -1,13 +1,17 @@
 //! Runs `/bin/sh` stubs through the confined process runner. No model is called.
 #![cfg(target_os = "linux")]
 
+#[path = "support/requirement.rs"]
+mod requirement;
+
 use open_colloquium::{
     adapters::{
         process::{execute, inspect, install_interrupt_handler, interrupted, Spawn},
-        sandbox::{supported, Sandbox},
+        sandbox::Sandbox,
         CancelToken, ProviderError,
     },
     artifacts::MAX_ARTIFACT_BYTES,
+    coordinator::Coordinator,
 };
 use std::{
     collections::BTreeSet,
@@ -38,8 +42,7 @@ const HELPER_DIR: &str = "OC_SANDBOX_HELPER_DIR";
 
 macro_rules! require_sandbox {
     () => {
-        if let Err(error) = supported() {
-            eprintln!("skipped: {error:#}");
+        if !requirement::sandbox_available() {
             return;
         }
     };
@@ -262,6 +265,31 @@ fn decoy_outside_sandbox_is_unreadable() {
     assert_eq!(run(&spawn), failed("exit code 1"));
     spawn.sandbox.read.push(decoy);
     assert_eq!(run(&spawn), Ok("identity map".into()));
+}
+
+/// The child knows the text it reviews, and the sandbox cannot stop it from asking whether a
+/// path exists and when it changed. That time would tell which agent wrote the text.
+#[test]
+fn artifact_cannot_be_located_from_its_body() {
+    require_sandbox!();
+    let dir = TempDir::new();
+    let c = Coordinator::open(&dir.join("state.sqlite")).unwrap();
+    let project = c.init("Q", false).unwrap();
+    c.submit(&project, "claude", "the draft").unwrap();
+    let artifacts = dir.join("artifacts").join(&project);
+    let known = fs::read_dir(&artifacts).unwrap().next().unwrap().unwrap();
+    let mut spawn = stub(&format!(
+        "cd '{}' || exit 7; ls 2>&- && exit 8; name=$(printf %s 'the draft' | sha256sum)
+         stat -c found \"${{name%% *}}\" 2>&-; stat -c known '{}'",
+        artifacts.display(),
+        known.path().display()
+    ));
+    assert_eq!(run(&spawn), Ok("known\n".into()));
+    // The same guess finds a file with the predictable name.
+    spawn.args[1] = spawn.args[1].replace("the draft", "abc");
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    fs::write(artifacts.join(abc), "abc").unwrap();
+    assert_eq!(run(&spawn), Ok("found\nknown\n".into()));
 }
 
 #[test]

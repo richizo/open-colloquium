@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     artifacts::MAX_ARTIFACT_BYTES,
-    protocol::{Phase, ProviderInfo},
+    protocol::{Egress, Phase, ProviderInfo},
 };
 use std::{
     env,
@@ -341,6 +341,27 @@ pub fn private_home(agent: &str) -> Option<PathBuf> {
     Some(in_config(&config, agent))
 }
 
+/// Everything that some agent CLI can read, write or execute as installed now, and all private
+/// homes. The owner's data must not be there.
+pub fn open_to_agents() -> Vec<PathBuf> {
+    let env_path = env::var_os("PATH").unwrap_or_default();
+    let mut open: Vec<_> = READ.iter().map(PathBuf::from).collect();
+    for spec in &SPECS {
+        let Some(home) = private_home(spec.agent) else {
+            continue;
+        };
+        if spec.disabled.is_none() {
+            let binary = find_binary(spec.binary, &env_path);
+            let sandbox = binary.and_then(|binary| spec.sandbox(&home, &binary).ok());
+            if let Some(sandbox) = sandbox {
+                open.extend([sandbox.read, sandbox.write, sandbox.execute].concat());
+            }
+        }
+        open.extend(home.parent().map(Path::to_path_buf));
+    }
+    open
+}
+
 /// The first executable file with this name, with links resolved. Relative entries are skipped:
 /// they would run whatever the current directory holds.
 fn find_binary(name: &str, path: &OsStr) -> Option<PathBuf> {
@@ -567,6 +588,29 @@ impl Provider for CliProvider {
         timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<String, ProviderError> {
+        self.run_recorded(request, timeout, cancel).0
+    }
+
+    fn run_recorded(
+        &self,
+        request: &Request,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> (Result<String, ProviderError>, Option<Egress>) {
+        let mut egress = None;
+        let result = self.call(request, timeout, cancel, &mut egress);
+        (result, egress)
+    }
+}
+
+impl CliProvider {
+    fn call(
+        &self,
+        request: &Request,
+        timeout: Duration,
+        cancel: &CancelToken,
+        egress: &mut Option<Egress>,
+    ) -> Result<String, ProviderError> {
         // Errors end up in the event log, so they carry a category and no path.
         let failed = |category: &str| ProviderError::Failed(category.into());
         let started = Instant::now();
@@ -608,6 +652,9 @@ impl Provider for CliProvider {
             )
             .map_err(|_| failed("installation changed"))?;
         spawn.group_file = Some(home.group_file());
-        execute(&spawn, left(), cancel)
+        home.hide_last_uses(SPECS.iter().map(|spec| (spec.agent, spec.login_file)));
+        let result = execute(&spawn, left(), cancel);
+        *egress = Some(proxy.finish());
+        result
     }
 }

@@ -7,6 +7,7 @@
 //! - Devices on the local network with a global IPv6 address, or a router's public IPv4
 //!   address, look like any public host and are reachable on port 443.
 
+use crate::protocol::Egress;
 use std::{
     future::Future,
     io,
@@ -36,7 +37,7 @@ use tokio::{
 const HTTPS: u16 = 443;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
-const MAX_RECORDS: usize = 1024;
+pub(crate) const MAX_RECORDS: usize = 1024;
 const MAX_DIALS: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -148,6 +149,18 @@ impl Proxy {
     /// Distinct hosts to which a connection was attempted.
     pub fn contacted(&self) -> Vec<String> {
         self.policy.state.lock().unwrap().contacted.clone()
+    }
+
+    /// Stops the proxy and says where the client went. Nothing can be contacted afterwards.
+    pub fn finish(self) -> Egress {
+        let policy = self.policy.clone();
+        drop(self);
+        let state = policy.state.lock().unwrap();
+        Egress {
+            contacted: state.contacted.clone(),
+            refused: state.refused.clone(),
+            omitted: 0,
+        }
     }
 }
 

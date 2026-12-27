@@ -3,9 +3,12 @@
 use crate::artifacts::hex;
 use crate::protocol::Event;
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path, time::Duration};
+use uuid::Uuid;
 
 const VERSION: u32 = 1;
 
@@ -157,6 +160,33 @@ impl EventStore {
         Ok(Self { db })
     }
 
+    /// Random text that only readers of the database know. Created on first use.
+    pub(crate) fn secret(&self) -> Result<String> {
+        let read = || {
+            self.db
+                .query_row("SELECT value FROM secret", [], |row| row.get(0))
+                .optional()
+        };
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS secret(
+              id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);",
+        )?;
+        if let Some(secret) = read()? {
+            return Ok(secret);
+        }
+        let new = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        // Another process may have been faster, and only one value may ever be used.
+        self.db
+            .execute("INSERT OR IGNORE INTO secret VALUES (1,?1)", [new])?;
+        read()?.context("The database has no secret")
+    }
+
+    pub(crate) fn projects(&self) -> Result<Vec<String>> {
+        let mut statement = self.db.prepare("SELECT DISTINCT project_id FROM events")?;
+        let projects = statement.query_map([], |row| row.get(0))?;
+        Ok(projects.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn load(&self, project: &str) -> Result<Vec<Event>> {
         records(&self.db, project)?
             .iter()
@@ -256,6 +286,16 @@ mod tests {
         let store = EventStore::open(&path).unwrap();
         assert_eq!(store.load("a").unwrap(), created("Q"));
         store.verify("a").unwrap();
+    }
+
+    #[test]
+    fn secret_is_random_and_permanent() {
+        let path = temp_dir().join("db.sqlite");
+        let secret = store_with_event(&path).secret().unwrap();
+        assert_eq!(secret.len(), 64);
+        assert_eq!(EventStore::open(&path).unwrap().secret().unwrap(), secret);
+        let other = store_with_event(&temp_dir().join("db.sqlite"));
+        assert_ne!(other.secret().unwrap(), secret);
     }
 
     #[test]

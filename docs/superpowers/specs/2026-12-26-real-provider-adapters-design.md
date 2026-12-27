@@ -45,10 +45,17 @@ installation; read and write access only to an empty per-job scratch directory,
 that CLI's login files and the minimum state it cannot start without. Execute
 rights only on the CLI binary and, where it needs it, the dynamic loader. The
 coordinator database, artifacts, repository, other CLIs' files and past session
-transcripts are not listed, so they are unreadable.
+transcripts are not listed, so they are unreadable. A database inside a listed
+path or next to the private homes is refused.
+
+Landlock does not hide metadata. A reviewer knows the draft's text, so a file
+name derived from the text alone would let it look up when the draft was stored
+and compare that with the times of each CLI's files. Artifact names therefore
+also depend on a secret in the database, and the times of all private homes are
+renewed before each job.
 
 **Network (Landlock, ABI 4).** A child may connect to one TCP port only, that of
-the job's proxy on 127.0.0.1, and may not listen.
+the job's proxy, and may not listen. The rule limits the port, not the address.
 
 **System calls (seccomp).** Sockets are limited to IPv4 and IPv6 TCP and to
 connected local stream pairs. Also denied: TCP Fast Open, io_uring, reaching
@@ -79,8 +86,14 @@ group is silently ignored.
 The coordinator runs one filtering proxy per job. It accepts only CONNECT to
 port 443, resolves names itself, refuses non-public addresses and connects to the
 address it checked. Drafts may reach any public host, so they can cite sources.
-Reviews may reach only the CLI's provider hosts, so that instructions planted in
-a draft cannot send data elsewhere. This holds whatever the CLI's flags do.
+Through the proxy, reviews may reach only the CLI's provider hosts, whatever the
+CLI's flags do. This stops instructions planted in a draft from sending data
+elsewhere with the CLI's own tools. It does not stop hostile code that connects
+directly to an outside server on the proxy's port, because Landlock limits the
+port, not the address. That is an accepted residual risk.
+
+The hosts that a job contacted or was refused are recorded when it ends, and
+`run` prints the refused ones.
 
 Real runs do not support an upstream proxy of the owner's yet and say so.
 
@@ -108,7 +121,7 @@ Around every job and login check, the private home is locked and emptied except
 for the login file. Otherwise a hijacked CLI could leave text or instructions
 there for later jobs, phases and projects. If the coordinator is killed, the home
 stays locked until the CLI's process group is gone. Accepted residual risk: the
-login file can still carry data in its content, size, mode and times.
+login file can still carry data in its content, size and mode.
 
 Before a real run and again before each job, each CLI's login type must be
 confirmed as a subscription. An API key login, or a type that cannot be
@@ -128,8 +141,8 @@ Verified with real calls inside the sandbox on 2026-12-27.
 
 Antigravity needs to listen on a loopback port, which the sandbox denies
 ([issue 4](https://github.com/richizo/open-colloquium/issues/4)). Both working
-CLIs run with their shell tools off. The proxy enforces the network side of the
-review rule.
+CLIs run with their shell tools off. The proxy enforces the hosts in reviews,
+within the limit described under Proxy.
 
 Login token refresh has not been observed yet.
 
@@ -166,7 +179,8 @@ work, which the owner can provide with `submit` or `review`.
 - Real jobs get one attempt per `run`, three in total, so a failure never burns
   quota by itself.
 - `JobStarted` records the provider name and CLI version. The field is optional,
-  so existing logs still load.
+  so existing logs still load. The same holds for the hosts in the events that
+  end a job.
 - `decide` rejects starting a job whose slot is filled, whose barrier is not
   complete or that would be a self-review.
 - Control characters other than newline and tab are removed from every draft and
@@ -182,7 +196,8 @@ version, whether it is logged in and whether the sandbox can be enforced.
 Automated tests never call a model. A stub script stands in for each CLI to test
 arguments, environment, standard input, timeout, cancel, output limits and exit
 codes. Sandbox tests run the stub against a decoy file and skip with a visible
-message where Landlock is unavailable.
+message where Landlock is unavailable. With `OC_REQUIRE_SANDBOX=1`, as in CI, they
+fail instead.
 
 ## Dependencies
 

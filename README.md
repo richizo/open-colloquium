@@ -13,7 +13,7 @@ Project site: <https://richizo.github.io/open-colloquium/>
 
 Early prototype (v0.1.0). The Rust CLI records every state change in an
 append-only, hash-chained event log and keeps drafts and reviews as
-content-addressed files. It implements the submission and review barriers,
+files verified by their hash. It implements the submission and review barriers,
 blind review and synthesis packets, cancellation and verification. `run` fills
 in drafts and reviews with Claude Code and Codex in a sandbox, or with generated
 text in a fake project. The synthesis itself, document exchange, revisions and
@@ -139,6 +139,7 @@ session, save its answer and continue:
 mkdir -p runs
 cargo run -q -- prompt "$PROJECT" > runs/question.md
 cargo run -q -- submit "$PROJECT" antigravity runs/antigravity-draft.md
+rm runs/antigravity-draft.md   # its name and size would tell a reviewer the author
 cargo run -q -- run "$PROJECT" --confirm-model-calls   # Claude and Codex reviews
 cargo run -q -- review-packet "$PROJECT" antigravity > runs/review-antigravity.md
 # Once for each of the two aliases in the packet:
@@ -153,10 +154,16 @@ who wrote which draft. Give an agent only the output of `prompt` or its own
 
 Each job has three attempts over all runs, and a real run uses at most one of
 them. A failed or interrupted job (Ctrl-C, or a killed coordinator) uses one.
-Run the same command again to retry. After three, add the work with `submit` or
-`review`.
+Run the same command again to retry. After three, `run` names the job, and you add
+the work with `submit` or `review`.
 
-See the [security model](docs/SECURITY.md) for what the sandbox does not cover.
+**During a run, do not run `submit`, `review` or any command with a secret in its
+arguments**: agents can see the command lines of all processes. A hijacked CLI can
+also use its login for anything the account allows, so prefer a dedicated account.
+
+The database cannot be in a directory that an agent CLI can read or next to the
+private homes. See the [security model](docs/SECURITY.md) for what the sandbox does
+not cover.
 
 ## Run by hand
 

@@ -161,6 +161,15 @@ fn is_directory_left(dir: &File, name: &CStr) -> io::Result<bool> {
     }
 }
 
+/// Sets all times of `path` to now, without following a link.
+pub fn touch(path: &Path) -> io::Result<()> {
+    let path = c_name(path.as_os_str())?;
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: the path is a C string, and null means the current time.
+    check(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), std::ptr::null(), flags) })
+        .map(drop)
+}
+
 /// Whether a process of the group still exists. One that belongs to another user is not a child
 /// of this program, but a later process with the same number.
 pub fn group_exists(group: i32) -> bool {

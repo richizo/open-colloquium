@@ -3,7 +3,7 @@ mod support;
 
 #[cfg(target_os = "linux")]
 use open_colloquium::{
-    protocol::{Event, FailureReason},
+    protocol::{Event, FailureReason, JobKey, Phase},
     store::EventStore,
 };
 use std::{
@@ -144,7 +144,7 @@ fn doctor_lists_all_three() {
     assert!(output.contains("disabled"));
     assert!(!output.contains("owner@example.com"));
     assert!(!lab.root.join(".council").exists());
-    if open_colloquium::adapters::sandbox::supported().is_ok() {
+    if support::requirement::sandbox_available() {
         assert_eq!(output.matches("status: ready").count(), 2, "{output}");
         assert!(output.contains("version: 2.1.358 (verified)"), "{output}");
     } else {
@@ -182,8 +182,7 @@ fn doctor_reports_an_upstream_proxy() {
 /// A real project next to usable stubs of both working CLIs, or nothing without a sandbox.
 #[cfg(target_os = "linux")]
 fn real_project(extra: &[(&str, &str)]) -> Option<(support::Lab, String)> {
-    if let Err(error) = open_colloquium::adapters::sandbox::supported() {
-        eprintln!("skipped: {error:#}");
+    if !support::requirement::sandbox_available() {
         return None;
     }
     let lab = support::Lab::new();
@@ -328,7 +327,7 @@ fn clis_are_checked_on_every_run() {
     lab.install("claude", &[("version", "9.9.9"), support::CLAUDE_OK[1]]);
     let (_, stdout, stderr) = lab_run(&lab, &run);
     assert!(stdout.contains("9.9.9 is not the verified"), "{stdout}");
-    assert!(stdout.contains("up to 0 model calls"), "{stdout}");
+    assert!(stdout.contains("makes no model calls"), "{stdout}");
     assert!(!stderr.contains("owner@example.com") && !stdout.contains("owner@example.com"));
 
     let allowed = [&run[..], &["--allow-unverified-version", "--timeout", "60"]].concat();
@@ -394,5 +393,172 @@ fn run_prints_no_control_characters() {
     for output in [stdout, stderr] {
         assert!(!output.contains(['\u{1b}', '\u{202e}']), "{output:?}");
         assert!(!output.lines().any(|line| line.starts_with("status fake")));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn database_that_agents_can_read_is_refused() {
+    let lab = support::Lab::new();
+    lab.install("codex", &support::CODEX_OK);
+    let link = |target: PathBuf, name: &str| {
+        let link = lab.root.join(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        link
+    };
+    let package = lab.root.join("codex-package");
+    let program = lab.home("claude").parent().unwrap().to_path_buf();
+    support::private_dir(&lab.root.join("split"));
+    link(package.clone(), "split/artifacts");
+    for db in [
+        package.join("new/state.sqlite"),
+        package.join("bin/state.sqlite"),
+        program.join("state.sqlite"),
+        lab.home("claude").join("state.sqlite"),
+        program.join("new/state.sqlite"),
+        link(package.clone(), "directory-link").join("state.sqlite"),
+        lab.root.join("split/state.sqlite"),
+        "/usr/share/open-colloquium-test/state.sqlite".into(),
+    ] {
+        let shown = db.to_str().unwrap();
+        let (success, _, stderr) = lab_run(&lab, &["--db", shown, "init", "What?"]);
+        assert!(
+            !success && stderr.contains("agents can"),
+            "{shown}: {stderr}"
+        );
+        assert!(!db.exists() && !package.join("new").exists(), "{shown}");
+    }
+    // SQLite would create the target.
+    let db = link(package.join("state.sqlite"), "file-link");
+    let init = ["--db", db.to_str().unwrap(), "init", "What?"];
+    let (success, _, stderr) = lab_run(&lab, &init);
+    assert!(!success && stderr.contains("broken link"), "{stderr}");
+    assert!(!package.join("state.sqlite").exists());
+    fs::write(package.join("state.sqlite"), "").unwrap();
+    let (success, _, stderr) = lab_run(&lab, &init);
+    assert!(!success && stderr.contains("agents can"), "{stderr}");
+
+    // An unrelated directory with the program's name is fine, for example this repository.
+    let db = lab.root.join("open-colloquium/state.sqlite");
+    let init = ["--db", db.to_str().unwrap(), "init", "What?"];
+    let (success, _, stderr) = lab_run(&lab, &init);
+    assert!(success, "{stderr}");
+
+    // Written there by an earlier version, it must not be deleted.
+    let db = lab.home("claude").join("state.sqlite");
+    fs::write(&db, "kept").unwrap();
+    let (success, _, stderr) = lab_run(&lab, &["--db", db.to_str().unwrap(), "doctor"]);
+    assert!(!success && stderr.contains("agents can"), "{stderr}");
+    assert!(db.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closed_output_does_not_stop_a_run() {
+    let Some((lab, p)) = real_project(&[]) else {
+        return;
+    };
+    let mut command = lab_command(&lab, &["run", &p, "--confirm-model-calls"]);
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("some work is missing"), "{stderr}");
+    let events = events(&lab, &p);
+    let succeeded = events
+        .iter()
+        .filter(|event| matches!(event, Event::JobSucceeded { .. }));
+    assert_eq!(succeeded.count(), 2, "{events:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_closes_the_stale_job_of_a_cancelled_project() {
+    let lab = support::Lab::new();
+    let p = ok(&lab.root, &["init", "What?"]).trim().to_owned();
+    let stale = Event::JobStarted {
+        job: JobKey {
+            phase: Phase::Draft,
+            agent: "claude".into(),
+            target: None,
+        },
+        provider: None,
+    };
+    let store = EventStore::open(&lab.root.join(".council/state.sqlite")).unwrap();
+    store.execute(&p, "test", |_| Ok(vec![stale])).unwrap();
+    ok(&lab.root, &["cancel", &p]);
+    let (success, _, stderr) = lab_run(&lab, &["run", &p]);
+    assert!(!success && stderr.contains("cancelled"), "{stderr}");
+    let events = events(&lab, &p);
+    assert!(
+        matches!(events.last(), Some(Event::JobCancelled { .. })),
+        "{events:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn jobs_without_attempts_are_named() {
+    let Some((lab, p)) = real_project(&[("answer_exit", "3")]) else {
+        return;
+    };
+    let run = ["run", p.as_str(), "--confirm-model-calls"];
+    for attempt in 1..=3 {
+        let (_, stdout, _) = lab_run(&lab, &run);
+        assert_eq!(
+            stdout.contains("No attempts left: claude draft"),
+            attempt == 3
+        );
+    }
+    for args in [&run[..], &run[..2]] {
+        let (success, stdout, _) = lab_run(&lab, args);
+        assert!(!success);
+        assert!(stdout.contains("makes no model calls"), "{stdout}");
+        assert!(
+            stdout.contains("No attempts left: claude draft."),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("up to 0") && !stdout.contains("are retried"));
+        assert!(stdout.contains(&format!("submit {p} claude")), "{stdout}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn second_run_is_refused_before_any_cli_is_checked() {
+    let lab = support::Lab::new();
+    let p = ok(&lab.root, &["init", "What?"]).trim().to_owned();
+    let lock = fs::File::create(lab.root.join(".council/state.sqlite.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let (success, stdout, stderr) = lab_run(&lab, &["run", &p]);
+    assert!(
+        !success && stderr.contains("another run is active"),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn refused_hosts_are_recorded_and_reported() {
+    for (exit, kind) in [("", "JobSucceeded"), ("3", "JobFailed")] {
+        // The reserved name never resolves.
+        let extra = [("connect", "example.invalid:443"), ("answer_exit", exit)];
+        let Some((lab, p)) = real_project(&extra) else {
+            return;
+        };
+        let (_, stdout, _) = lab_run(&lab, &["run", &p, "--confirm-model-calls"]);
+        let refused = "Refused: claude draft: example.invalid:443\n";
+        assert!(stdout.contains(refused), "{stdout}");
+        let ends: Vec<_> = events(&lab, &p)
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap())
+            .filter(|event| event["egress"].is_object())
+            .collect();
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends[0]["kind"], kind);
+        assert_eq!(ends[0]["egress"]["refused"][0], "example.invalid:443");
+        assert_eq!(ends[1]["egress"]["refused"], serde_json::json!([]));
     }
 }
