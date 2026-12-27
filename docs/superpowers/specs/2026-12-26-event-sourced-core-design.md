@@ -1,6 +1,6 @@
 # Event-sourced core
 
-Status: proposed, awaiting approval.
+Status: approved.
 
 ## Intent
 
@@ -115,11 +115,6 @@ running `run`; a separate pause and resume state is left for the Herdr milestone
 `init --fake` marks a project as fake in `ProjectCreated`. `run` only acts on
 fake projects, and `submit` and `review` work on both, so generated text can
 never enter a real research log.
-
-## Open decisions for the owner
-
-1. Is `cancel` final (proposed), or can a cancelled project be reopened?
-2. Is an explicit `init --fake` marker (proposed) acceptable?
 
 ## Compatibility
 
