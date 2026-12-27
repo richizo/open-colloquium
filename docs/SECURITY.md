@@ -20,3 +20,9 @@
 The first scaffold provides logical review barriers, not OS-level enforcement.
 Before live use, implement secure storage permissions, isolated execution, a
 trusted artifact manifest and explicit approval handling.
+
+## Reporting a vulnerability
+
+Use GitHub private vulnerability reporting (the "Report a vulnerability" button
+on the repository Security tab). Do not open a public issue for security
+problems.
