@@ -54,11 +54,35 @@ work, and produce auditable recommendations. The human remains the director.
 A replacement for Herdr, a browser dashboard, training models, storing account
 passwords, circumventing quotas, or assuming agreement establishes truth.
 
+## Roadmap
+
+- [x] Sandboxed providers for Claude Code and Codex.
+- [ ] Full real run, from question to synthesis packet.
+- [ ] Interactive terminal interface with slash commands.
+- [ ] Pending: integration driver for Antigravity (`agy`) inside the sandbox
+  ([#4](https://github.com/richizo/open-colloquium/issues/4)). Until then its
+  work is added with `submit` and `review`.
+
 ## Verified so far
 
-Verified with automated tests and fake providers only:
+With automated tests, using fake providers and stub CLIs:
 
 - No review is accepted or built before the first-round barrier.
 - Restart recovers protocol state without repeating succeeded jobs.
 - Barriers, duplicate protection, self-review rejection, cross-project
   isolation, cancellation and recovery.
+- Sandbox and proxy rules, on x86_64 only.
+- A real project needs confirmation, stays within the announced number of calls
+  and stops at a barrier when a provider is missing.
+
+With manual probes that made real calls, on 2026-12-27, for Claude Code 2.1.358
+and Codex 0.180.0:
+
+- Each CLI answers inside the sandbox with a subscription login.
+
+Not verified:
+
+- A full end-to-end run with real providers.
+- Refresh of a login token inside the sandbox; it has not been observed.
+- aarch64.
+- Antigravity, which is disabled.

@@ -1,56 +1,16 @@
-//! Provider interface and the deterministic fake used until real adapters exist.
+//! Deterministic provider for fake projects and tests. No model is called.
 
-use crate::artifacts::{hex, MAX_ARTIFACT_BYTES};
+use super::{CancelToken, Capabilities, Provider, ProviderError, Request};
+use crate::{
+    artifacts::{hex, MAX_ARTIFACT_BYTES},
+    protocol::ProviderInfo,
+};
 use sha2::{Digest, Sha256};
 use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicU32, Ordering},
     thread,
     time::{Duration, Instant},
 };
-
-pub struct Capabilities {
-    pub max_output_bytes: usize,
-}
-
-/// Everything a provider may see. It must hold only the current phase's inputs.
-pub struct Request {
-    pub prompt: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ProviderError {
-    Failed(String),
-    Timeout,
-    Cancelled,
-}
-
-#[derive(Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
-
-impl CancelToken {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-pub trait Provider: Send + Sync {
-    fn capabilities(&self) -> Capabilities;
-
-    /// Implementations must return once `timeout` elapses or `cancel` is set.
-    fn run(
-        &self,
-        request: &Request,
-        timeout: Duration,
-        cancel: &CancelToken,
-    ) -> Result<String, ProviderError>;
-}
 
 pub enum FakeBehavior {
     Succeed,
@@ -81,6 +41,17 @@ impl Provider for FakeProvider {
         Capabilities {
             max_output_bytes: MAX_ARTIFACT_BYTES,
         }
+    }
+
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            name: "fake".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+
+    fn is_fake(&self) -> bool {
+        true
     }
 
     fn run(
@@ -119,12 +90,14 @@ impl Provider for FakeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Phase;
     use std::thread;
 
     fn call(provider: &FakeProvider, prompt: &str, timeout: u64) -> Result<String, ProviderError> {
         provider.run(
             &Request {
                 prompt: prompt.into(),
+                phase: Phase::Draft,
             },
             Duration::from_millis(timeout),
             &CancelToken::default(),
@@ -169,7 +142,10 @@ mod tests {
         let token = CancelToken::default();
         let remote = token.clone();
         let canceller = thread::spawn(move || remote.cancel());
-        let request = Request { prompt: "p".into() };
+        let request = Request {
+            prompt: "p".into(),
+            phase: Phase::Draft,
+        };
         let result = provider.run(&request, Duration::from_secs(30), &token);
         canceller.join().unwrap();
         assert_eq!(result, Err(ProviderError::Cancelled));
