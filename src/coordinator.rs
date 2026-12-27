@@ -63,7 +63,12 @@ fn sanitize(body: &str) -> String {
 
 // Naming another draft would let a reader work out who wrote this review.
 fn check_mentions(state: &State, target: &str, body: &str) -> Result<()> {
-    let body = body.to_lowercase();
+    // Separators, visible or not, must not split an alias past the match.
+    let body: String = body
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     ensure!(
         !state
             .drafts
@@ -996,5 +1001,26 @@ mod tests {
         assert!(c.review(&p, "claude", &others[0], "\x1b\u{202e}").is_err());
         let p = c.init("Q", false).unwrap();
         assert!(c.submit(&p, "claude", "\x07\u{2069}\n").is_err());
+    }
+
+    #[test]
+    fn separators_cannot_hide_another_alias() {
+        let (c, _) = coordinator();
+        let p = drafted(&c);
+        let others: Vec<_> = aliases(&c, &p)
+            .into_iter()
+            .filter(|(author, _)| author != "claude")
+            .map(|(_, alias)| alias)
+            .collect();
+        let (head, tail) = others[1][..8].split_at(4);
+        for separator in [
+            '\u{200b}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{ad}', '\u{200e}', '\n', ' ',
+        ] {
+            let body = format!("Compared with {head}{separator}{tail}");
+            assert!(
+                c.review(&p, "claude", &others[0], &body).is_err(),
+                "{separator:?}"
+            );
+        }
     }
 }
