@@ -20,6 +20,13 @@ pub struct JobKey {
     pub target: Option<String>,
 }
 
+/// The tool that answered a job, recorded so that a result can be traced to a version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub name: String,
+    pub version: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRef {
     pub hash: String,
@@ -56,6 +63,9 @@ pub enum Event {
     },
     JobStarted {
         job: JobKey,
+        // Logs written before providers were recorded have no such field.
+        #[serde(default)]
+        provider: Option<ProviderInfo>,
     },
     JobSucceeded {
         job: JobKey,
@@ -85,7 +95,7 @@ pub enum Command {
         target: String,
         artifact: ArtifactRef,
     },
-    StartJob(JobKey),
+    StartJob(JobKey, Option<ProviderInfo>),
     SucceedJob(JobKey),
     FailJob(JobKey, FailureReason),
     CancelJob(JobKey),
@@ -149,7 +159,7 @@ impl State {
                 self.reviews
                     .insert((reviewer.clone(), target.clone()), artifact.clone());
             }
-            Event::JobStarted { job } => {
+            Event::JobStarted { job, .. } => {
                 let state = self.jobs.entry(job.clone()).or_default();
                 state.attempts += 1;
                 state.running = true;
@@ -164,6 +174,42 @@ impl State {
             }
             Event::ProjectCancelled => self.cancelled = true,
         }
+        Ok(())
+    }
+
+    /// Whether the draft or review this job would produce is already recorded.
+    pub fn filled(&self, job: &JobKey) -> bool {
+        match &job.target {
+            None => self.drafts.contains_key(&job.agent),
+            Some(target) => self
+                .reviews
+                .contains_key(&(job.agent.clone(), target.clone())),
+        }
+    }
+
+    fn check_job(&self, job: &JobKey) -> Result<()> {
+        check_agent(&job.agent)?;
+        match (job.phase, &job.target) {
+            (Phase::Draft, None) => {}
+            (Phase::Draft, Some(_)) => bail!("Draft job has a target"),
+            (Phase::Review, None) => bail!("Review job has no target"),
+            (Phase::Review, Some(target)) => self.check_review_target(&job.agent, target)?,
+        }
+        ensure!(!self.filled(job), "Job slot is already filled");
+        Ok(())
+    }
+
+    fn check_review_target(&self, reviewer: &str, target: &str) -> Result<()> {
+        ensure!(
+            self.drafts_complete(),
+            "Independent draft barrier is not complete"
+        );
+        let (author, _) = self
+            .drafts
+            .iter()
+            .find(|(_, draft)| draft.alias == target)
+            .context("Unknown draft in this project")?;
+        ensure!(author != reviewer, "Self-review is forbidden");
         Ok(())
     }
 
@@ -232,16 +278,7 @@ pub fn decide(state: Option<&State>, command: Command) -> Result<Vec<Event>> {
             artifact,
         } => {
             check_agent(&reviewer)?;
-            ensure!(
-                state.drafts_complete(),
-                "Independent draft barrier is not complete"
-            );
-            let (author, _) = state
-                .drafts
-                .iter()
-                .find(|(_, draft)| draft.alias == target)
-                .context("Unknown draft in this project")?;
-            ensure!(*author != reviewer, "Self-review is forbidden");
+            state.check_review_target(&reviewer, &target)?;
             for ((other_reviewer, other_target), other) in &state.reviews {
                 if *other_reviewer == reviewer {
                     ensure!(*other_target != target, "Review already submitted");
@@ -257,14 +294,14 @@ pub fn decide(state: Option<&State>, command: Command) -> Result<Vec<Event>> {
                 artifact,
             }]
         }
-        Command::StartJob(job) => {
-            check_agent(&job.agent)?;
+        Command::StartJob(job, provider) => {
             if let Some(known) = state.jobs.get(&job) {
                 ensure!(!known.succeeded, "Job already succeeded");
                 ensure!(!known.running, "Job is already running");
                 ensure!(known.attempts < MAX_ATTEMPTS, "Job has no attempts left");
             }
-            vec![Event::JobStarted { job }]
+            state.check_job(&job)?;
+            vec![Event::JobStarted { job, provider }]
         }
         Command::SucceedJob(job) => {
             ensure!(state.running(&job), "Job is not running");
@@ -410,38 +447,131 @@ mod tests {
     fn job_attempts_are_bounded() {
         let mut log = project();
         for _ in 0..MAX_ATTEMPTS {
-            apply(&mut log, Command::StartJob(job("claude"))).unwrap();
+            apply(&mut log, Command::StartJob(job("claude"), None)).unwrap();
             apply(
                 &mut log,
                 Command::FailJob(job("claude"), FailureReason::Timeout),
             )
             .unwrap();
         }
-        assert!(error(&mut log, Command::StartJob(job("claude"))).contains("attempts"));
+        assert!(error(&mut log, Command::StartJob(job("claude"), None)).contains("attempts"));
     }
 
     #[test]
     fn succeeded_job_never_restarts() {
         let mut log = project();
-        apply(&mut log, Command::StartJob(job("claude"))).unwrap();
-        assert!(apply(&mut log, Command::StartJob(job("claude"))).is_err());
+        apply(&mut log, Command::StartJob(job("claude"), None)).unwrap();
+        assert!(apply(&mut log, Command::StartJob(job("claude"), None)).is_err());
         apply(&mut log, Command::SucceedJob(job("claude"))).unwrap();
-        assert!(apply(&mut log, Command::StartJob(job("claude"))).is_err());
+        assert!(apply(&mut log, Command::StartJob(job("claude"), None)).is_err());
     }
 
     #[test]
     fn cancel_is_final() {
         let mut log = project();
-        apply(&mut log, Command::StartJob(job("claude"))).unwrap();
+        apply(&mut log, Command::StartJob(job("claude"), None)).unwrap();
         apply(&mut log, Command::Cancel).unwrap();
         for command in [
             draft("claude"),
-            Command::StartJob(job("codex")),
+            Command::StartJob(job("codex"), None),
             Command::SucceedJob(job("claude")),
             Command::Cancel,
         ] {
             assert_eq!(error(&mut log, command), "Project is cancelled");
         }
         apply(&mut log, Command::CancelJob(job("claude"))).unwrap();
+    }
+
+    fn review_job(reviewer: &str, author: &str) -> JobKey {
+        JobKey {
+            phase: Phase::Review,
+            agent: reviewer.into(),
+            target: Some(format!("alias-{author}")),
+        }
+    }
+
+    fn start(job: JobKey) -> Command {
+        Command::StartJob(job, None)
+    }
+
+    #[test]
+    fn start_job_needs_open_slot() {
+        let mut log = project();
+        apply(&mut log, draft("claude")).unwrap();
+        assert!(error(&mut log, start(job("claude"))).contains("already filled"));
+        let mut log = drafted();
+        apply(&mut log, review("claude", "codex", "r")).unwrap();
+        assert!(error(&mut log, start(review_job("claude", "codex"))).contains("already filled"));
+        apply(&mut log, start(review_job("claude", "antigravity"))).unwrap();
+    }
+
+    #[test]
+    fn review_job_needs_draft_barrier() {
+        let mut log = project();
+        apply(&mut log, draft("claude")).unwrap();
+        assert_eq!(
+            error(&mut log, start(review_job("codex", "claude"))),
+            "Independent draft barrier is not complete"
+        );
+    }
+
+    #[test]
+    fn self_review_job_rejected() {
+        let mut log = drafted();
+        assert_eq!(
+            error(&mut log, start(review_job("claude", "claude"))),
+            "Self-review is forbidden"
+        );
+    }
+
+    #[test]
+    fn malformed_job_rejected() {
+        let mut log = drafted();
+        assert_eq!(
+            error(&mut log, start(review_job("claude", "elsewhere"))),
+            "Unknown draft in this project"
+        );
+        let mut targetless = review_job("claude", "codex");
+        targetless.target = None;
+        assert_eq!(
+            error(&mut log, start(targetless)),
+            "Review job has no target"
+        );
+        let mut log = project();
+        let mut targeted = job("claude");
+        targeted.target = Some("alias-codex".into());
+        assert_eq!(error(&mut log, start(targeted)), "Draft job has a target");
+    }
+
+    #[test]
+    fn job_start_records_provider() {
+        let mut log = project();
+        let provider = ProviderInfo {
+            name: "name".into(),
+            version: "1.0".into(),
+        };
+        let command = Command::StartJob(job("claude"), Some(provider.clone()));
+        let events = apply(&mut log, command).unwrap();
+        assert_eq!(
+            events,
+            [Event::JobStarted {
+                job: job("claude"),
+                provider: Some(provider),
+            }]
+        );
+    }
+
+    #[test]
+    fn old_job_started_still_loads() {
+        let json =
+            r#"{"kind":"JobStarted","job":{"phase":"Draft","agent":"claude","target":null}}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            event,
+            Event::JobStarted {
+                job: job("claude"),
+                provider: None,
+            }
+        );
     }
 }

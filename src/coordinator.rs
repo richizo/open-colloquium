@@ -49,6 +49,18 @@ impl Frame {
     }
 }
 
+/// Strips terminal escapes and bidi overrides, which would let participant text
+/// rewrite what the reader of a packet or terminal sees.
+fn sanitize(body: &str) -> String {
+    body.chars()
+        .filter(|&c| {
+            matches!(c, '\n' | '\t')
+                || !(c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        })
+        .collect()
+}
+
 // Naming another draft would let a reader work out who wrote this review.
 fn check_mentions(state: &State, target: &str, body: &str) -> Result<()> {
     let body = body.to_lowercase();
@@ -119,6 +131,7 @@ impl Coordinator {
 
     pub fn submit(&self, project: &str, agent: &str, body: &str) -> Result<()> {
         self.state(project)?;
+        let body = &sanitize(body);
         ensure!(!body.trim().is_empty(), "Draft cannot be empty");
         let command = Command::SubmitDraft {
             agent: agent.to_owned(),
@@ -164,6 +177,7 @@ impl Coordinator {
 
     pub fn review(&self, project: &str, reviewer: &str, alias: &str, body: &str) -> Result<()> {
         let state = self.state(project)?;
+        let body = &sanitize(body);
         ensure!(!body.trim().is_empty(), "Review cannot be empty");
         check_mentions(&state, alias, body)?;
         let command = Command::SubmitReview {
@@ -284,20 +298,21 @@ impl Coordinator {
             .as_ref();
         loop {
             let state = self.state(project)?;
-            let filled = match &job.target {
-                None => state.drafts.contains_key(&job.agent),
-                Some(target) => state
-                    .reviews
-                    .contains_key(&(job.agent.clone(), target.clone())),
-            };
             let attempts = state.jobs.get(&job).map_or(0, |j| j.attempts);
-            if state.cancelled || filled || attempts >= MAX_ATTEMPTS {
+            if state.cancelled || state.filled(&job) || attempts >= MAX_ATTEMPTS {
                 return Ok(());
             }
             let request = Request {
                 prompt: self.prompt(project, &state, &job)?,
             };
-            self.apply(project, COORDINATOR, Command::StartJob(job.clone()))?;
+            let start = Command::StartJob(job.clone(), None);
+            if let Err(error) = self.apply(project, COORDINATOR, start) {
+                // The director may have filled the slot by hand since the check above.
+                if self.state(project)?.filled(&job) {
+                    continue;
+                }
+                return Err(error);
+            }
             let outcome = self.call(project, provider, &request, timeout)?;
             let limit = provider
                 .capabilities()
@@ -375,6 +390,7 @@ impl Coordinator {
 
     /// Records the output and the job's success in one transaction.
     fn complete(&self, project: &str, job: &JobKey, output: &str) -> Result<()> {
+        let output = &sanitize(output);
         ensure!(!output.trim().is_empty(), "Output is empty");
         let artifact = self.artifacts.put(project, output)?;
         self.store.execute(project, COORDINATOR, |log| {
@@ -615,6 +631,7 @@ mod tests {
         CancelToken, Capabilities, FakeBehavior, FakeProvider, Provider, ProviderError, Request,
     };
     use crate::protocol::FailureReason;
+    use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -681,7 +698,8 @@ mod tests {
             agent: "claude".into(),
             target: None,
         };
-        c.apply(&p, "coordinator", Command::StartJob(job)).unwrap();
+        c.apply(&p, "coordinator", Command::StartJob(job, None))
+            .unwrap();
         run(&c, &p, &fakes(|| FakeBehavior::Succeed));
         assert_eq!(failures(&c, &p), [FailureReason::Interrupted]);
         assert_eq!(c.counts(&p).unwrap(), (3, 6));
@@ -885,5 +903,98 @@ mod tests {
                 .collect();
             assert!(shown.is_sorted());
         }
+    }
+
+    const DIRTY: &str = "a\x1b]0;t\x07b\n\tc\u{202e}";
+    const CLEAN: &str = "a]0;tb\n\tc";
+
+    struct DirtyProvider(u8);
+
+    impl Provider for DirtyProvider {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                max_output_bytes: 1024,
+            }
+        }
+
+        fn run(
+            &self,
+            request: &Request,
+            _: Duration,
+            _: &CancelToken,
+        ) -> Result<String, ProviderError> {
+            // One reviewer's two reviews must differ, so the output depends on the prompt.
+            let digest = Sha256::digest(request.prompt.as_bytes());
+            Ok(format!("{DIRTY}{}-{digest:x}", self.0))
+        }
+    }
+
+    fn bodies(c: &Coordinator, project: &str) -> Vec<String> {
+        let state = c.state(project).unwrap();
+        let drafts = state.drafts.values().map(|draft| &draft.artifact);
+        drafts
+            .chain(state.reviews.values())
+            .map(|artifact| c.artifacts.get(project, artifact).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn control_characters_are_removed() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        for (number, agent) in AGENTS.iter().enumerate() {
+            c.submit(&p, agent, &format!("{DIRTY}{number}")).unwrap();
+        }
+        let (_, alias) = aliases(&c, &p)
+            .into_iter()
+            .find(|(author, _)| author == "codex")
+            .unwrap();
+        c.review(&p, "claude", &alias, &format!("{DIRTY}r"))
+            .unwrap();
+        let mut stored = bodies(&c, &p);
+        stored.sort();
+        let mut expected: Vec<_> = ["0", "1", "2", "r"]
+            .map(|suffix| format!("{CLEAN}{suffix}"))
+            .into();
+        expected.sort();
+        assert_eq!(stored, expected);
+    }
+
+    #[test]
+    fn control_characters_are_removed_from_generated_output() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let providers: Providers = AGENTS
+            .iter()
+            .zip(1..)
+            .map(|(agent, variant)| {
+                let provider: Box<dyn Provider> = Box::new(DirtyProvider(variant));
+                (agent.to_string(), provider)
+            })
+            .collect();
+        run(&c, &p, &providers);
+        let stored = bodies(&c, &p);
+        assert!(stored.len() >= 6);
+        for body in stored {
+            assert!(body.starts_with(CLEAN), "{body:?}");
+            assert!(!body.contains(['\x1b', '\x07', '\u{202e}']), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn control_characters_cannot_hide_an_alias_or_empty_body() {
+        let (c, _) = coordinator();
+        let p = drafted(&c);
+        let others: Vec<_> = aliases(&c, &p)
+            .into_iter()
+            .filter(|(author, _)| author != "claude")
+            .map(|(_, alias)| alias)
+            .collect();
+        let (head, tail) = others[1].split_at(4);
+        let body = format!("Compared with {head}\u{2066}{tail}");
+        assert!(c.review(&p, "claude", &others[0], &body).is_err());
+        assert!(c.review(&p, "claude", &others[0], "\x1b\u{202e}").is_err());
+        let p = c.init("Q", false).unwrap();
+        assert!(c.submit(&p, "claude", "\x07\u{2069}\n").is_err());
     }
 }
