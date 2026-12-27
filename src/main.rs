@@ -1,11 +1,20 @@
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
-use open_colloquium::{artifacts::MAX_ARTIFACT_BYTES, coordinator::Coordinator};
+use open_colloquium::{
+    adapters::{FakeBehavior, FakeProvider, Provider},
+    artifacts::MAX_ARTIFACT_BYTES,
+    coordinator::Coordinator,
+    protocol::AGENTS,
+};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+const JOB_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -48,6 +57,10 @@ enum Command {
     Status {
         project: String,
     },
+    /// Advance a fake project with fake providers. No model is called.
+    Run {
+        project: String,
+    },
     /// Stop a project for good.
     Cancel {
         project: String,
@@ -70,6 +83,18 @@ fn read_input(path: &Path) -> Result<String> {
         path.display()
     );
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
+}
+
+fn fake_providers() -> BTreeMap<String, Box<dyn Provider>> {
+    AGENTS
+        .iter()
+        .zip(1..)
+        .map(|(agent, variant)| {
+            let provider: Box<dyn Provider> =
+                Box::new(FakeProvider::new(variant, FakeBehavior::Succeed));
+            (agent.to_string(), provider)
+        })
+        .collect()
 }
 
 fn main() -> Result<()> {
@@ -100,6 +125,13 @@ fn main() -> Result<()> {
         Command::Status { project } => {
             let (drafts, reviews) = c.counts(&project)?;
             println!("Drafts: {drafts}/3 | Reviews: {reviews}/6");
+        }
+        Command::Run { project } => {
+            let report = c.run(&project, &fake_providers(), JOB_TIMEOUT)?;
+            println!(
+                "Jobs: {} succeeded, {} failed",
+                report.succeeded, report.failed
+            );
         }
         Command::Cancel { project } => c.cancel(&project)?,
         Command::Verify { project } => {

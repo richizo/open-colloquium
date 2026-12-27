@@ -53,3 +53,12 @@ work, and produce auditable recommendations. The human remains the director.
 
 A replacement for Herdr, a browser dashboard, training models, storing account
 passwords, circumventing quotas, or assuming agreement establishes truth.
+
+## Verified so far
+
+Verified with automated tests and fake providers only:
+
+- No review is accepted or built before the first-round barrier.
+- Restart recovers protocol state without repeating succeeded jobs.
+- Barriers, duplicate protection, self-review rejection, cross-project
+  isolation, cancellation and recovery.

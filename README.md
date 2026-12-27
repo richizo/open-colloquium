@@ -14,12 +14,14 @@ Project site: <https://richizo.github.io/open-colloquium/>
 
 ## Status
 
-Early scaffold (v0.1.0). The Rust CLI implements local project creation, immutable
-first drafts, a submission barrier, blind review packets, cross-review
-submission, a review barrier, and synthesis packet generation. Agent
-execution, document exchange, revisions, and Herdr automation are planned, not
-implemented. The current code builds, passes its tests and is clippy-clean on
-stable Rust 1.98.
+Early prototype (v0.1.0). The Rust CLI records every state change in an
+append-only, hash-chained event log and keeps drafts and reviews as
+content-addressed files. It implements the submission and review barriers,
+blind review and synthesis packets, cancellation, verification, and a full run
+with fake providers. Real agent execution, document exchange, revisions and
+Herdr automation are planned, not implemented.
+
+Databases created before the event log are not supported; use a new `--db` path.
 
 ## Architecture overview
 
@@ -45,10 +47,11 @@ flowchart TD
 
 The coordinator is the sole owner of the identity map. Agents receive only
 phase-specific inputs and approved artifacts, not direct database access.
-SQLite stores protocol state, metadata, and review records; the planned artifact
-store holds documents, research evidence, and code. WAL mode, backups, optional
-SQLCipher encryption, and OS-enforced workspace isolation are hardening goals,
-not guarantees of the current scaffold.
+SQLite stores the event log, the only source of protocol state. The artifact
+store next to it holds drafts and reviews. The hash chain detects corruption and
+naive edits, but not someone with write access who rewrites the whole chain or
+removes its newest events. Backups, encryption and OS-enforced workspace
+isolation are hardening goals, not guarantees.
 
 ## Research and blind peer-review workflow
 
@@ -104,6 +107,15 @@ Keep the coordinator database and source drafts inaccessible to reviewer agents.
 A shared OS account with unrestricted file access is not a security boundary.
 The current prototype strips author metadata at export but cannot guarantee
 anonymity if the report content itself identifies its author.
+
+## Other commands
+
+```sh
+cargo run -- verify "$PROJECT"   # check the event chain and artifact hashes
+cargo run -- cancel "$PROJECT"   # stop a project for good
+# Exercise the whole protocol without calling any model:
+cargo run -- run "$(cargo run -q -- init --fake 'Dry run')"
+```
 
 ## Roadmap and technical design
 

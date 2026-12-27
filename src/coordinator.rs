@@ -1,16 +1,46 @@
 //! Use cases. The only module that sees both the event log and artifact bodies.
 
-use crate::artifacts::ArtifactStore;
-use crate::protocol::{decide, replay, Command, Event, State, AGENTS};
-use crate::store::EventStore;
+use crate::adapters::{CancelToken, Provider, ProviderError, Request};
+use crate::artifacts::{ArtifactStore, MAX_ARTIFACT_BYTES};
+use crate::protocol::{
+    decide, replay, Command, Event, FailureReason, JobKey, Phase, State, AGENTS, MAX_ATTEMPTS,
+};
+use crate::store::{private_file, EventStore};
 use anyhow::{ensure, Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::{thread, time::Duration};
 use uuid::Uuid;
 
 /// Actor recorded for actions taken by the human through the CLI.
 const DIRECTOR: &str = "director";
+/// Actor recorded for actions taken by `run`.
+const COORDINATOR: &str = "coordinator";
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Default)]
+pub struct RunReport {
+    pub succeeded: usize,
+    pub failed: usize,
+}
+
+type Providers = BTreeMap<String, Box<dyn Provider>>;
+
+// Naming another draft would let a reader work out who wrote this review.
+fn check_mentions(state: &State, target: &str, body: &str) -> Result<()> {
+    let body = body.to_lowercase();
+    ensure!(
+        !state
+            .drafts
+            .values()
+            .any(|draft| draft.alias != target && body.contains(&draft.alias)),
+        "Review mentions another draft's alias"
+    );
+    Ok(())
+}
 
 pub struct Coordinator {
+    db: PathBuf,
     store: EventStore,
     artifacts: ArtifactStore,
 }
@@ -31,6 +61,7 @@ impl Coordinator {
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         Ok(Self {
+            db: db.to_path_buf(),
             store,
             artifacts: ArtifactStore::new(parent.join("artifacts")),
         })
@@ -104,15 +135,7 @@ impl Coordinator {
     pub fn review(&self, project: &str, reviewer: &str, alias: &str, body: &str) -> Result<()> {
         let state = self.state(project)?;
         ensure!(!body.trim().is_empty(), "Review cannot be empty");
-        // Naming another draft would let a reader work out who wrote this review.
-        let lowercase = body.to_lowercase();
-        ensure!(
-            !state
-                .drafts
-                .values()
-                .any(|draft| draft.alias != alias && lowercase.contains(&draft.alias)),
-            "Review mentions another draft's alias"
-        );
+        check_mentions(&state, alias, body)?;
         let command = Command::SubmitReview {
             reviewer: reviewer.to_owned(),
             target: alias.to_owned(),
@@ -154,6 +177,205 @@ impl Coordinator {
         self.state(project)?;
         self.apply(project, DIRECTOR, Command::Cancel)?;
         Ok(())
+    }
+
+    /// Fills the open slots of a fake project by calling the providers, one job at a time.
+    pub fn run(
+        &self,
+        project: &str,
+        providers: &Providers,
+        timeout: Duration,
+    ) -> Result<RunReport> {
+        let state = self.state(project)?;
+        ensure!(
+            state.fake,
+            "run only works on projects created with init --fake"
+        );
+        for agent in AGENTS {
+            ensure!(providers.contains_key(agent), "No provider for {agent}");
+        }
+        let mut lock_path = self.db.clone().into_os_string();
+        lock_path.push(".lock");
+        let lock = private_file().open(lock_path)?;
+        lock.try_lock().context("another run is active")?;
+
+        // Holding the lock, any job still marked as running was left by a dead process.
+        for (job, _) in self.state(project)?.jobs.iter().filter(|(_, j)| j.running) {
+            self.end_job(project, job, FailureReason::Interrupted)?;
+        }
+        ensure!(!self.state(project)?.cancelled, "Project is cancelled");
+
+        let mut report = RunReport::default();
+        for agent in AGENTS {
+            let job = JobKey {
+                phase: Phase::Draft,
+                agent: agent.to_owned(),
+                target: None,
+            };
+            self.fill(project, job, providers, timeout, &mut report)?;
+        }
+        let state = self.state(project)?;
+        if !state.drafts_complete() {
+            return Ok(report);
+        }
+        for reviewer in AGENTS {
+            for (author, draft) in &state.drafts {
+                if author != reviewer {
+                    let job = JobKey {
+                        phase: Phase::Review,
+                        agent: reviewer.to_owned(),
+                        target: Some(draft.alias.clone()),
+                    };
+                    self.fill(project, job, providers, timeout, &mut report)?;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Runs one job until its slot is filled, its attempts are used up or the project stops.
+    fn fill(
+        &self,
+        project: &str,
+        job: JobKey,
+        providers: &Providers,
+        timeout: Duration,
+        report: &mut RunReport,
+    ) -> Result<()> {
+        let provider = providers
+            .get(&job.agent)
+            .context("No provider for this job")?
+            .as_ref();
+        loop {
+            let state = self.state(project)?;
+            let filled = match &job.target {
+                None => state.drafts.contains_key(&job.agent),
+                Some(target) => state
+                    .reviews
+                    .contains_key(&(job.agent.clone(), target.clone())),
+            };
+            let attempts = state.jobs.get(&job).map_or(0, |j| j.attempts);
+            if state.cancelled || filled || attempts >= MAX_ATTEMPTS {
+                return Ok(());
+            }
+            let request = Request {
+                prompt: self.prompt(project, &state, &job)?,
+            };
+            self.apply(project, COORDINATOR, Command::StartJob(job.clone()))?;
+            let outcome = self.call(project, provider, &request, timeout)?;
+            let limit = provider
+                .capabilities()
+                .max_output_bytes
+                .min(MAX_ARTIFACT_BYTES);
+            let failure = match outcome {
+                Ok(output) if output.len() > limit => Some(FailureReason::Oversized),
+                Ok(output) => self
+                    .complete(project, &job, &output)
+                    .err()
+                    .map(|error| FailureReason::Error(format!("{error:#}"))),
+                Err(ProviderError::Timeout) => Some(FailureReason::Timeout),
+                Err(ProviderError::Failed(message)) => Some(FailureReason::Error(message)),
+                Err(ProviderError::Cancelled) => Some(FailureReason::Error("cancelled".into())),
+            };
+            match failure {
+                None => report.succeeded += 1,
+                Some(reason) => {
+                    if !self.end_job(project, &job, reason)? {
+                        report.failed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Builds the prompt from the current phase's inputs only.
+    fn prompt(&self, project: &str, state: &State, job: &JobKey) -> Result<String> {
+        let question = &state.question;
+        let Some(target) = &job.target else {
+            let instructions = include_str!("../prompts/research.md");
+            return Ok(format!("{instructions}\n\nQuestion: {question}\n"));
+        };
+        let draft = state
+            .drafts
+            .values()
+            .find(|draft| draft.alias == *target)
+            .context("Unknown draft in this project")?;
+        let body = self.artifacts.get(project, &draft.artifact)?;
+        let instructions = include_str!("../prompts/review.md");
+        Ok(format!(
+            "# Blind review\n\nQuestion: {question}\n\n{instructions}\n\n## Draft {target}\n\n{body}\n"
+        ))
+    }
+
+    /// Calls the provider while watching the log so that `cancel` can interrupt it.
+    fn call(
+        &self,
+        project: &str,
+        provider: &dyn Provider,
+        request: &Request,
+        timeout: Duration,
+    ) -> Result<Result<String, ProviderError>> {
+        let token = CancelToken::default();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| provider.run(request, timeout, &token));
+            while !worker.is_finished() {
+                match self.state(project) {
+                    Ok(state) if !state.cancelled => {}
+                    Ok(_) => token.cancel(),
+                    Err(error) => {
+                        token.cancel();
+                        return Err(error);
+                    }
+                }
+                thread::sleep(CANCEL_POLL);
+            }
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("Provider panicked"))
+        })
+    }
+
+    /// Records the output and the job's success in one transaction.
+    fn complete(&self, project: &str, job: &JobKey, output: &str) -> Result<()> {
+        ensure!(!output.trim().is_empty(), "Output is empty");
+        let artifact = self.artifacts.put(project, output)?;
+        self.store.execute(project, COORDINATOR, |log| {
+            let mut state = replay(log)?.context("Unknown project")?;
+            let submission = match &job.target {
+                None => Command::SubmitDraft {
+                    agent: job.agent.clone(),
+                    alias: Uuid::new_v4().to_string(),
+                    artifact,
+                },
+                Some(target) => {
+                    check_mentions(&state, target, output)?;
+                    Command::SubmitReview {
+                        reviewer: job.agent.clone(),
+                        target: target.clone(),
+                        artifact,
+                    }
+                }
+            };
+            let mut events = decide(Some(&state), submission)?;
+            state = replay(&[log, events.as_slice()].concat())?.context("Unknown project")?;
+            events.extend(decide(Some(&state), Command::SucceedJob(job.clone()))?);
+            Ok(events)
+        })?;
+        Ok(())
+    }
+
+    /// Closes a running job without a result. Returns true if it was cancelled, not failed.
+    fn end_job(&self, project: &str, job: &JobKey, reason: FailureReason) -> Result<bool> {
+        let events = self.store.execute(project, COORDINATOR, |log| {
+            let state = replay(log)?.context("Unknown project")?;
+            let command = if state.cancelled {
+                Command::CancelJob(job.clone())
+            } else {
+                Command::FailJob(job.clone(), reason)
+            };
+            decide(Some(&state), command)
+        })?;
+        Ok(matches!(events.as_slice(), [Event::JobCancelled { .. }]))
     }
 
     /// Checks the hash chain and every artifact the log refers to.
@@ -349,5 +571,217 @@ mod tests {
             assert_eq!(result.unwrap_err().to_string(), "Unknown project");
         }
         assert!(!db.parent().unwrap().join("artifacts").exists());
+    }
+
+    use crate::adapters::{
+        CancelToken, Capabilities, FakeBehavior, FakeProvider, Provider, ProviderError, Request,
+    };
+    use crate::protocol::FailureReason;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    type Providers = BTreeMap<String, Box<dyn Provider>>;
+
+    fn fakes(behavior: impl Fn() -> FakeBehavior) -> Providers {
+        AGENTS
+            .iter()
+            .zip(1..)
+            .map(|(agent, variant)| {
+                let provider: Box<dyn Provider> = Box::new(FakeProvider::new(variant, behavior()));
+                (agent.to_string(), provider)
+            })
+            .collect()
+    }
+
+    fn run(c: &Coordinator, project: &str, providers: &Providers) -> RunReport {
+        c.run(project, providers, Duration::from_millis(200))
+            .unwrap()
+    }
+
+    fn failures(c: &Coordinator, project: &str) -> Vec<FailureReason> {
+        let log = c.store.load(project).unwrap();
+        log.into_iter()
+            .filter_map(|event| match event {
+                Event::JobFailed { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn run_completes_fake_project() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let providers = fakes(|| FakeBehavior::Succeed);
+        let report = run(&c, &p, &providers);
+        assert_eq!((report.succeeded, report.failed), (9, 0));
+        assert_eq!(c.counts(&p).unwrap(), (3, 6));
+        c.verify(&p).unwrap();
+        let events = c.store.load(&p).unwrap().len();
+        assert_eq!(run(&c, &p, &providers).succeeded, 0);
+        assert_eq!(c.store.load(&p).unwrap().len(), events);
+    }
+
+    #[test]
+    fn run_refuses_real_project() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let providers = fakes(|| FakeBehavior::Succeed);
+        let error = c.run(&p, &providers, Duration::from_secs(1)).err().unwrap();
+        assert!(error.to_string().contains("--fake"));
+        assert_eq!(c.store.load(&p).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_job_is_retried() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let job = JobKey {
+            phase: Phase::Draft,
+            agent: "claude".into(),
+            target: None,
+        };
+        c.apply(&p, "coordinator", Command::StartJob(job)).unwrap();
+        run(&c, &p, &fakes(|| FakeBehavior::Succeed));
+        assert_eq!(failures(&c, &p), [FailureReason::Interrupted]);
+        assert_eq!(c.counts(&p).unwrap(), (3, 6));
+    }
+
+    #[test]
+    fn three_failures_exhaust_slot() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let providers = fakes(|| FakeBehavior::Fail);
+        assert_eq!(run(&c, &p, &providers).failed, 9);
+        assert_eq!(run(&c, &p, &providers).failed, 0);
+        c.submit(&p, "claude", "by hand").unwrap();
+        assert_eq!(c.counts(&p).unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn timeout_and_oversized_are_recorded() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        run(&c, &p, &fakes(|| FakeBehavior::Hang));
+        assert!(failures(&c, &p)
+            .iter()
+            .all(|r| *r == FailureReason::Timeout));
+        assert_eq!(failures(&c, &p).len(), 9);
+        let p = c.init("Q", true).unwrap();
+        run(&c, &p, &fakes(|| FakeBehavior::Oversized));
+        assert_eq!(failures(&c, &p)[0], FailureReason::Oversized);
+        assert_eq!(c.counts(&p).unwrap(), (0, 0));
+    }
+
+    struct Recording(Arc<Mutex<Vec<String>>>);
+
+    impl Provider for Recording {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                max_output_bytes: 1024,
+            }
+        }
+
+        fn run(
+            &self,
+            request: &Request,
+            _: Duration,
+            _: &CancelToken,
+        ) -> Result<String, ProviderError> {
+            let mut seen = self.0.lock().unwrap();
+            seen.push(request.prompt.clone());
+            Ok(format!("output {}", seen.len()))
+        }
+    }
+
+    #[test]
+    fn review_jobs_see_one_anonymous_draft() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let providers: Providers = AGENTS
+            .iter()
+            .map(|agent| {
+                let provider: Box<dyn Provider> = Box::new(Recording(prompts.clone()));
+                (agent.to_string(), provider)
+            })
+            .collect();
+        run(&c, &p, &providers);
+        let prompts = prompts.lock().unwrap();
+        let reviews: Vec<_> = prompts.iter().filter(|p| p.contains("## Draft ")).collect();
+        assert_eq!(reviews.len(), 6);
+        for prompt in reviews {
+            assert_eq!(prompt.matches("## Draft ").count(), 1);
+            for agent in AGENTS {
+                assert!(!prompt.to_lowercase().contains(agent));
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_interrupts_running_job() {
+        let (c, db) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let project = p.clone();
+        let canceller = std::thread::spawn(move || {
+            let other = Coordinator::open(&db).unwrap();
+            while other.store.load(&project).unwrap().len() < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other.cancel(&project).unwrap();
+        });
+        let providers = fakes(|| FakeBehavior::Hang);
+        c.run(&p, &providers, Duration::from_secs(30)).unwrap();
+        canceller.join().unwrap();
+        let log = c.store.load(&p).unwrap();
+        assert!(matches!(log.last(), Some(Event::JobCancelled { .. })));
+    }
+
+    struct SubmitsByHand(PathBuf, String);
+
+    impl Provider for SubmitsByHand {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                max_output_bytes: 1024,
+            }
+        }
+
+        fn run(&self, _: &Request, _: Duration, _: &CancelToken) -> Result<String, ProviderError> {
+            let c = Coordinator::open(&self.0).unwrap();
+            // Also called for review jobs, where the duplicate submission is just rejected.
+            let _ = c.submit(&self.1, "claude", "by hand");
+            Ok("generated".into())
+        }
+    }
+
+    #[test]
+    fn manual_submit_during_run() {
+        let (c, db) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let mut providers = fakes(|| FakeBehavior::Succeed);
+        providers.insert("claude".into(), Box::new(SubmitsByHand(db, p.clone())));
+        let report = run(&c, &p, &providers);
+        assert!(report.failed >= 1);
+        let log = c.store.load(&p).unwrap();
+        let drafts = log
+            .iter()
+            .filter(|e| matches!(e, Event::DraftSubmitted { agent, .. } if agent == "claude"))
+            .count();
+        assert_eq!(drafts, 1);
+        assert!(matches!(failures(&c, &p)[0], FailureReason::Error(_)));
+    }
+
+    #[test]
+    fn concurrent_run_refused() {
+        let (c, db) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let mut lock = db.into_os_string();
+        lock.push(".lock");
+        let file = std::fs::File::create(lock).unwrap();
+        file.try_lock().unwrap();
+        let providers = fakes(|| FakeBehavior::Succeed);
+        let error = c.run(&p, &providers, Duration::from_secs(1)).err().unwrap();
+        assert!(error.to_string().contains("another run is active"));
     }
 }

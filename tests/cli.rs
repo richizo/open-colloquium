@@ -80,3 +80,14 @@ fn bad_input_files() {
     }
     assert_eq!(ok(&dir, &["status", p]), "Drafts: 0/3 | Reviews: 0/6\n");
 }
+
+#[test]
+fn fake_run() {
+    let dir = workspace();
+    let real = ok(&dir, &["init", "What?"]).trim().to_owned();
+    let (success, _, stderr) = cli(&dir, &["run", &real]);
+    assert!(!success && stderr.contains("--fake"), "{stderr}");
+    let fake = ok(&dir, &["init", "--fake", "What?"]).trim().to_owned();
+    assert_eq!(ok(&dir, &["run", &fake]), "Jobs: 9 succeeded, 0 failed\n");
+    ok(&dir, &["verify", &fake]);
+}
