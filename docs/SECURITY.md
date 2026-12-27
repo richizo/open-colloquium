@@ -55,8 +55,9 @@ If the kernel cannot enforce all of the following, real providers do not run.
   namespaces, mounts and io_uring is denied.
 - **Proxy.** It accepts only CONNECT to port 443, resolves names itself and refuses
   non-public addresses. Drafts may reach any public host. Through the proxy,
-  reviews may reach only `api.anthropic.com` (Claude Code), or `chatgpt.com` and
-  `auth.openai.com` (Codex).
+  reviews may reach only `api.anthropic.com` and `platform.claude.com` (Claude
+  Code), or `chatgpt.com` and `auth.openai.com` (Codex). `platform.claude.com` is
+  there to renew an expired login, which has not been observed yet.
 - **Egress record.** The event that ends a job holds the hosts that the proxy
   contacted and refused, and `run` prints the refused ones. Names are cleaned and
   the lists are bounded. Connections that bypass the proxy (see below) are not

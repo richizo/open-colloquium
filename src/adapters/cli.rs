@@ -156,7 +156,8 @@ pub const SPECS: [CliSpec; 3] = [
         verified_version: "2.1.358",
         draft_args: claude_args!("WebSearch,WebFetch"),
         review_args: claude_args!("WebSearch"),
-        hosts: &["api.anthropic.com"],
+        // The second one is only for renewing an expired login.
+        hosts: &["api.anthropic.com", "platform.claude.com"],
         login_args: &["auth", "status"],
         is_subscription: claude_subscription,
         login_file: ".credentials.json",

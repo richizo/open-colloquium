@@ -135,7 +135,7 @@ Verified with real calls inside the sandbox on 2026-12-27.
 
 | CLI | Version | Drafts | Reviews | Hosts in reviews |
 |-----|---------|--------|---------|------------------|
-| Claude Code | 2.1.358 | web search and fetch | web search | `api.anthropic.com` |
+| Claude Code | 2.1.358 | web search and fetch | web search | `api.anthropic.com`, `platform.claude.com` |
 | Codex | 0.180.0 | live web search | cached web search | `chatgpt.com`, `auth.openai.com` |
 | Antigravity | 1.6.3 | disabled | disabled | |
 
@@ -144,7 +144,9 @@ Antigravity needs to listen on a loopback port, which the sandbox denies
 CLIs run with their shell tools off. The proxy enforces the hosts in reviews,
 within the limit described under Proxy.
 
-Login token refresh has not been observed yet.
+`platform.claude.com` is where Claude Code renews an expired login. It was added
+after the calls above, and a login token refresh has not been observed yet for
+any CLI.
 
 ## Verification spike
 

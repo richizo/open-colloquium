@@ -247,7 +247,8 @@ fn draft_and_review_use_their_args() {
 
 #[test]
 fn hosts_and_paths_are_the_verified_ones() {
-    assert_eq!(spec("claude").hosts, ["api.anthropic.com"]);
+    let claude = ["api.anthropic.com", "platform.claude.com"];
+    assert_eq!(spec("claude").hosts, claude);
     assert_eq!(spec("codex").hosts, ["chatgpt.com", "auth.openai.com"]);
     let existing = |paths: &[&str]| -> Vec<PathBuf> {
         let paths = paths.iter().map(PathBuf::from);
