@@ -69,7 +69,10 @@ adds a root daemon to the trusted base.
 prompt (drafts: to any public site). The port rule does not restrict the
 address, so hostile code could reach an outside server listening on the job's
 port. Whatever a child can write is untrusted afterwards. Kernel bugs and
-resource exhaustion remain.
+resource exhaustion remain. A listed loader or a memory file can run other code,
+which stays confined. A child can change the mode or times of files it may only
+read, and cannot signal its own subprocesses one by one. Changing the process
+group is silently ignored.
 
 ## Proxy
 
@@ -96,8 +99,39 @@ Real runs do not support an upstream proxy of the owner's yet and say so.
 
 ## Login state
 
-A child never gets write access to a directory that holds a CLI's settings or
-hooks. If a CLI cannot start or refresh its login without that, it gets a private
+A child never gets write access to a directory that holds the owner's CLI
+settings or hooks. Each CLI has a private home under
+`~/.config/open-colloquium/`, with its own one-time login. If a CLI cannot start or refresh its login without that, it gets a private
+config directory of its own, outside the owner's, with a one-time login done by
+the owner. Credentials are never copied. A CLI that needs the system keyring is
+disabled.
+
+Before a real run, each CLI's login type must be confirmed as a subscription. An
+API key login, or a type that cannot be determined, disables that CLI. Overage
+billing configured on the owner's account is outside what the program can see.
+
+## Tool restrictions
+
+Verified with real calls inside the sandbox on 2026-12-27.
+
+| CLI | Version | Drafts | Reviews | Hosts in reviews |
+|-----|---------|--------|---------|------------------|
+| Claude Code | 2.1.358 | web search and fetch | web search | `api.anthropic.com` |
+| Codex | 0.180.0 | live web search | cached web search | `chatgpt.com`, `auth.openai.com` |
+| Antigravity | 1.6.3 | disabled | disabled | |
+
+Antigravity needs to listen on a loopback port, which the sandbox denies
+([issue 4](https://github.com/richizo/open-colloquium/issues/4)). Both working
+CLIs run with their shell tools off. The proxy enforces the network side of the
+review rule.
+
+Login token refresh has not been observed yet.
+
+## Login state
+
+A child never gets write access to a directory that holds the owner's CLI
+settings or hooks. Each CLI has a private home under
+`~/.config/open-colloquium/`, with its own one-time login. If a CLI cannot start or refresh its login without that, it gets a private
 config directory of its own, outside the owner's, with a one-time login done by
 the owner. Credentials are never copied. A CLI that needs the system keyring is
 disabled.
