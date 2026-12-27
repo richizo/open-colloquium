@@ -1,13 +1,20 @@
 //! Filtering CONNECT proxy: the only way out of the sandbox. The client is hostile.
+//!
+//! Known limits:
+//! - Tunnels have no idle limit; they last until either side or the proxy closes them.
+//! - Clients are not authenticated, so any local process can use the port while a job runs.
+//! - The TLS server name inside a tunnel is not compared with the CONNECT host.
+//! - Devices on the local network with a global IPv6 address, or a router's public IPv4
+//!   address, look like any public host and are reachable on port 443.
 
 use std::{
     future::Future,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdListener, UdpSocket},
     pin::Pin,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hyper::{
@@ -30,6 +37,7 @@ const HTTPS: u16 = 443;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_RECORDS: usize = 1024;
+const MAX_DIALS: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -45,7 +53,7 @@ type Pending<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;
 struct Network {
     port: u16,
     request_timeout: Duration,
-    /// Applies to the lookup and to each connection attempt.
+    /// Applies to the lookup, then again to all connection attempts together.
     connect_timeout: Duration,
     resolve: Box<dyn Fn(String) -> Pending<Vec<IpAddr>> + Send + Sync>,
     connect: Box<dyn Fn(SocketAddr) -> Pending<TcpStream> + Send + Sync>,
@@ -75,7 +83,8 @@ struct Policy {
     state: Mutex<State>,
 }
 
-/// One job's proxy. Dropping it stops the listener and closes open tunnels.
+/// One job's proxy. Dropping it stops the listener and closes open tunnels. A name
+/// lookup cannot be cancelled, so its thread may briefly outlive the proxy.
 pub struct Proxy {
     port: u16,
     policy: Arc<Policy>,
@@ -101,7 +110,10 @@ impl Proxy {
         let listener = StdListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
-        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let runtime = Builder::new_current_thread()
+            .max_blocking_threads(MAX_CONNECTIONS)
+            .enable_all()
+            .build()?;
         let listener = {
             let _context = runtime.enter();
             TcpListener::from_std(listener)?
@@ -318,9 +330,14 @@ impl Policy {
         if !addresses.iter().copied().all(is_public) || !self.record_contact(&target.host) {
             return Err(self.refuse(target, StatusCode::FORBIDDEN));
         }
-        for address in addresses {
+        let deadline = Instant::now() + limit;
+        let dials = addresses.len().min(MAX_DIALS);
+        for (index, address) in addresses.into_iter().take(dials).enumerate() {
             let address = SocketAddr::new(address, target.port);
-            if let Ok(Ok(upstream)) = timeout(limit, (self.network.connect)(address)).await {
+            // An equal share each, so that a silent address cannot use up all the time.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let share = left / (dials - index) as u32;
+            if let Ok(Ok(upstream)) = timeout(share, (self.network.connect)(address)).await {
                 let _ = upstream.set_nodelay(true);
                 return Ok(upstream);
             }
@@ -358,8 +375,12 @@ async fn resolve(host: String) -> io::Result<Vec<IpAddr>> {
 }
 
 async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
-    let stream = TcpStream::connect(address).await?;
     // This machine may own a public address, which would expose its local services.
+    // Only a local address can be bound; where the system allows any, all are refused.
+    if UdpSocket::bind((address.ip(), 0)).is_ok() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let stream = TcpStream::connect(address).await?;
     if stream.local_addr()?.ip() == address.ip() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -420,11 +441,11 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
             mpsc,
         },
-        time::Instant,
     };
 
     const PUBLIC: &str = "93.184.215.14";
     const UNREACHABLE: &str = "93.184.215.15";
+    const SILENT: &str = "93.184.215.16";
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
@@ -461,6 +482,9 @@ mod tests {
                     Box::pin(async move {
                         if address.ip() == ip(UNREACHABLE) {
                             return Err(ErrorKind::ConnectionRefused.into());
+                        }
+                        if address.ip() == ip(SILENT) {
+                            std::future::pending::<()>().await;
                         }
                         TcpStream::connect(target).await
                     })
@@ -788,13 +812,54 @@ mod tests {
     }
 
     #[test]
+    fn silent_address_leaves_time_for_the_next() {
+        let limit = Duration::from_millis(600);
+        let lab = lab_with(Hosts::AnyPublic, &[SILENT, PUBLIC], limit);
+        lab.tunnel("example.com:443");
+    }
+
+    #[test]
+    fn dialling_has_one_deadline() {
+        let limit = Duration::from_millis(400);
+        let lab = lab_with(Hosts::AnyPublic, &[SILENT; 8], limit);
+        let started = Instant::now();
+        assert_eq!(lab.status("example.com:443"), 502);
+        assert!(started.elapsed() < limit * 4);
+    }
+
+    #[test]
+    fn dials_a_bounded_number_of_addresses() {
+        let lab = lab(Hosts::AnyPublic, &[UNREACHABLE; 20]);
+        assert_eq!(lab.status("example.com:443"), 502);
+        assert_eq!(lab.dialled.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn checks_addresses_beyond_the_dialling_limit() {
+        let mut addresses = [PUBLIC; 9];
+        addresses[8] = "10.0.0.1";
+        let lab = lab(Hosts::AnyPublic, &addresses);
+        assert_eq!(lab.status("example.com:443"), 403);
+        lab.assert_nothing_dialled();
+    }
+
+    #[test]
     fn does_not_connect_to_this_machine() {
-        let listener = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-        let error = runtime
-            .block_on(connect(listener.local_addr().unwrap()))
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        let mut addresses = vec!["127.0.0.1"];
+        // Linux reaches the whole 127/8 block from 127.0.0.1, so the two ends differ.
+        if cfg!(target_os = "linux") {
+            addresses.push("127.0.0.2");
+        }
+        for address in addresses {
+            let listener = StdListener::bind((ip(address), 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let error = runtime
+                .block_on(connect(listener.local_addr().unwrap()))
+                .expect_err(address);
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
     }
 
     #[test]
