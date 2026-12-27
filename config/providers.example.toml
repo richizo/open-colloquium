@@ -1,0 +1,14 @@
+# Design-only configuration; automatic adapters are not implemented yet.
+[providers.claude]
+command = "claude"
+
+[providers.codex]
+command = "codex"
+
+[providers.antigravity]
+command = "agy"
+
+[execution]
+mode = "manual"
+allow_file_writes = false
+allow_unattended_approvals = false

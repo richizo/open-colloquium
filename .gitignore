@@ -1,0 +1,13 @@
+/target/
+/.council/
+/runs/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db
+*.db-*
+.claude/settings.local.json
