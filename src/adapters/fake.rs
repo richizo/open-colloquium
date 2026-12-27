@@ -1,56 +1,13 @@
-//! Provider interface and the deterministic fake used until real adapters exist.
+//! Deterministic provider for fake projects and tests. No model is called.
 
+use super::{CancelToken, Capabilities, Provider, ProviderError, Request};
 use crate::artifacts::MAX_ARTIFACT_BYTES;
 use sha2::{Digest, Sha256};
 use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicU32, Ordering},
     thread,
     time::{Duration, Instant},
 };
-
-pub struct Capabilities {
-    pub max_output_bytes: usize,
-}
-
-/// Everything a provider may see. It must hold only the current phase's inputs.
-pub struct Request {
-    pub prompt: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ProviderError {
-    Failed(String),
-    Timeout,
-    Cancelled,
-}
-
-#[derive(Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
-
-impl CancelToken {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-pub trait Provider: Send + Sync {
-    fn capabilities(&self) -> Capabilities;
-
-    /// Implementations must return once `timeout` elapses or `cancel` is set.
-    fn run(
-        &self,
-        request: &Request,
-        timeout: Duration,
-        cancel: &CancelToken,
-    ) -> Result<String, ProviderError>;
-}
 
 pub enum FakeBehavior {
     Succeed,

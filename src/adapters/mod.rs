@@ -1,0 +1,56 @@
+//! Provider interface, the deterministic fake and the confined process runner.
+
+mod fake;
+pub mod process;
+pub mod sandbox;
+
+pub use fake::{FakeBehavior, FakeProvider};
+
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+pub struct Capabilities {
+    pub max_output_bytes: usize,
+}
+
+/// Everything a provider may see. It must hold only the current phase's inputs.
+pub struct Request {
+    pub prompt: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProviderError {
+    Failed(String),
+    Timeout,
+    Cancelled,
+}
+
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+pub trait Provider: Send + Sync {
+    fn capabilities(&self) -> Capabilities;
+
+    /// Implementations must return once `timeout` elapses or `cancel` is set.
+    fn run(
+        &self,
+        request: &Request,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<String, ProviderError>;
+}

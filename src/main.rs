@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use open_colloquium::{
-    adapters::{FakeBehavior, FakeProvider, Provider},
+    adapters::{process::install_interrupt_handler, FakeBehavior, FakeProvider, Provider},
     artifacts::MAX_ARTIFACT_BYTES,
     coordinator::Coordinator,
     protocol::AGENTS,
@@ -127,6 +127,7 @@ fn main() -> Result<()> {
             println!("Drafts: {drafts}/3 | Reviews: {reviews}/6");
         }
         Command::Run { project } => {
+            install_interrupt_handler();
             let report = c.run(&project, &fake_providers(), JOB_TIMEOUT)?;
             println!(
                 "Jobs: {} succeeded, {} failed",
