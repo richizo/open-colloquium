@@ -17,6 +17,7 @@ use std::{
     fs::{self, File},
     os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -358,11 +359,6 @@ fn unsafe_private_home_is_refused() {
     let provider = ready(&lab, "claude");
     let unsafe_home = Err(ProviderError::Failed("private home is not safe".into()));
 
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o750)).unwrap();
-    assert!(problem(&lab, "claude").contains("0700"));
-    // A child can loosen its own home after the check.
-    assert_eq!(call(provider.as_ref(), Phase::Draft), unsafe_home);
-
     fs::remove_dir_all(&home).unwrap();
     let missing = problem(&lab, "claude");
     assert!(
@@ -551,4 +547,83 @@ fn other_directories_are_never_emptied() {
         assert!(diagnosis.problem.unwrap().contains("private home"));
         assert!(kept.exists(), "{}", home.display());
     }
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[test]
+fn directory_modes_are_reset() {
+    require_sandbox!();
+    let lab = Lab::new();
+    let home = lab.home("claude");
+    lab.install("claude", &with(&CLAUDE_OK, ("lock_directories", "1")));
+    for before in [0o755, 0] {
+        fs::set_permissions(&home, fs::Permissions::from_mode(before)).unwrap();
+        let provider = ready(&lab, "claude");
+        assert_eq!(mode(&home), 0o700);
+        // The CLI sets the mode of its home and scratch directory to 0.
+        let answer = call(provider.as_ref(), Phase::Draft).unwrap();
+        assert_eq!(mode(&home), 0o700);
+        assert!(!Path::new(values(&answer, "cwd")[0]).exists());
+        assert_eq!(names(&home), [".credentials.json"]);
+    }
+}
+
+#[test]
+fn login_type_is_checked_before_every_job() {
+    require_sandbox!();
+    let lab = Lab::new();
+    lab.install("codex", &with(&CODEX_OK, ("refresh", "auth.json:api-key")));
+    let provider = ready(&lab, "codex");
+    assert!(call(provider.as_ref(), Phase::Draft).is_ok());
+    let refused = ProviderError::Failed("login is not a subscription".into());
+    assert_eq!(call(provider.as_ref(), Phase::Draft), Err(refused));
+}
+
+const HELPER_ROOT: &str = "OC_PROVIDER_HELPER_ROOT";
+
+#[test]
+#[ignore = "helper process for the test below"]
+fn job_helper() {
+    if let Some(root) = env::var_os(HELPER_ROOT) {
+        let lab = std::mem::ManuallyDrop::new(Lab { root: root.into() });
+        let _ = call(ready(&lab, "claude").as_ref(), Phase::Draft);
+    }
+}
+
+#[test]
+fn orphan_of_a_killed_coordinator_keeps_the_home_locked() {
+    require_sandbox!();
+    let lab = Lab::new();
+    let home = lab.home("claude");
+    let config = with(&CLAUDE_OK, ("hang", "1"));
+    lab.install("claude", &with(&config, ("orphan", "1")));
+    let mut helper = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "job_helper", "--ignored"])
+        .env(HELPER_ROOT, &lab.root)
+        // A killed coordinator leaves its scratch directory behind.
+        .env("TMPDIR", &lab.root)
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !home.join("started").exists() && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+
+    // The first process dies with the coordinator, its own child does not.
+    let problem = check(&lab, "claude").problem;
+    let untouched = home.join("started").exists();
+    let record = fs::read(home.with_extension("lock")).unwrap();
+    let group = i32::from_ne_bytes(record.try_into().expect("no process group was recorded"));
+    assert!(group > 1);
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+    assert!(problem.unwrap().contains("in use"));
+    assert!(untouched);
+
+    assert_eq!(check(&lab, "claude").problem, None);
+    assert_eq!(names(&home), [".credentials.json"]);
 }

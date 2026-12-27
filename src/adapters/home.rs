@@ -2,18 +2,29 @@
 //!
 //! A CLI can write to its home, so without this a hijacked one could pass text or instructions
 //! to later jobs, phases and projects. The login file can still carry them.
+//!
+//! The lock ends with this program, but a process that the CLI started may not. The lock file
+//! therefore names the CLI's process group, which the sandbox does not let its members leave,
+//! and the home stays locked while that group exists.
 
+#[cfg(target_os = "linux")]
+use super::tree::{empty, group_exists};
 use std::{
     fs::{self, File, TryLockError},
-    io,
+    io::{self, Read, Seek},
     path::{Component, Path, PathBuf},
+    sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use uuid::Uuid;
 
 const PROGRAM: &str = "open-colloquium";
 const POLL: Duration = Duration::from_millis(20);
+/// How long killed processes may take to disappear.
+const EXIT_PATIENCE: Duration = Duration::from_secs(2);
+
+/// The name of the only file to leave in a directory that is emptied.
+pub type Keep<'a> = Option<&'a str>;
 
 /// `$config/open-colloquium/<agent>`.
 pub fn in_config(config: &Path, agent: &str) -> PathBuf {
@@ -24,7 +35,7 @@ pub fn in_config(config: &Path, agent: &str) -> PathBuf {
 pub struct PrivateHome {
     path: PathBuf,
     login_file: &'static str,
-    lock: File,
+    lock: Arc<File>,
 }
 
 impl PrivateHome {
@@ -41,34 +52,34 @@ impl PrivateHome {
         let parent = program_directory(path, agent)
             .ok_or_else(|| format!("{shown} is not a private home of this program"))?;
         check_directory(parent)?;
-        // Next to the home, where the CLI cannot replace it.
+        // Next to the home, where the CLI cannot replace or read it.
         let lock = crate::store::private_file()
+            .read(true)
             .open(parent.join(format!("{agent}.lock")))
             .map_err(|_| format!("the private home {shown} cannot be locked"))?;
+        let in_use = || format!("the private home {shown} is in use");
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) if keep_waiting() => thread::sleep(POLL),
-                Err(TryLockError::WouldBlock) => {
-                    return Err(format!("the private home {shown} is in use"));
-                }
+                Err(TryLockError::WouldBlock) => return Err(in_use()),
                 Err(_) => return Err(format!("the private home {shown} cannot be locked")),
             }
         }
-        check_directory(path)?;
-        // A child can change the mode of its own home.
-        #[cfg(unix)]
-        if fs::metadata(path)
-            .map(|metadata| std::os::unix::fs::MetadataExt::mode(&metadata) & 0o777)
-            .ok()
-            != Some(0o700)
-        {
-            return Err(format!("the private home {shown} must have mode 0700"));
+        while let Some(group) = recorded_group(&lock) {
+            if !group_exists(group) {
+                break;
+            }
+            if !keep_waiting() {
+                return Err(format!("{} by process group {group}", in_use()));
+            }
+            thread::sleep(POLL);
         }
+        check_directory(path)?;
         let home = Self {
             path: path.to_path_buf(),
             login_file,
-            lock,
+            lock: Arc::new(lock),
         };
         home.clean()
             .map_err(|_| format!("the private home {shown} could not be emptied"))?;
@@ -79,7 +90,22 @@ impl PrivateHome {
         &self.path
     }
 
-    fn clean(&self) -> io::Result<()> {
+    /// Where a child that uses this home must record its process group before it starts.
+    pub fn group_file(&self) -> Arc<File> {
+        self.lock.clone()
+    }
+
+    /// Empties the home once the last child's process group is gone.
+    pub fn clean(&self) -> io::Result<()> {
+        let started = Instant::now();
+        while recorded_group(&self.lock).is_some_and(group_exists) {
+            if started.elapsed() >= EXIT_PATIENCE {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            thread::sleep(POLL);
+        }
+        // Otherwise an unrelated process that gets this number later would block the home.
+        self.lock.set_len(0)?;
         empty(&self.path, Some(self.login_file))
     }
 }
@@ -90,6 +116,13 @@ impl Drop for PrivateHome {
         let _ = self.clean();
         let _ = self.lock.unlock();
     }
+}
+
+fn recorded_group(mut lock: &File) -> Option<i32> {
+    let mut bytes = [0; 4];
+    lock.rewind().ok()?;
+    lock.read_exact(&mut bytes).ok()?;
+    Some(i32::from_ne_bytes(bytes))
 }
 
 fn program_directory<'a>(path: &'a Path, agent: &str) -> Option<&'a Path> {
@@ -114,66 +147,13 @@ fn check_directory(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Removes a directory that a child wrote. No process may still be writing to it.
-pub fn remove_tree(path: &Path) -> io::Result<()> {
-    empty(path, None)?;
-    fs::remove_dir(path)
+/// No child ever runs here, so there is nothing to clean.
+#[cfg(not(target_os = "linux"))]
+fn empty(_: &Path, _: Keep) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
-/// Deletes what is in `root` without following links, except a regular file named `keep`.
-///
-/// Nested directories are moved up to `root` first. `remove_dir_all` recurses, so a child could
-/// overflow the stack with a deep tree, and it fails on directories that cannot be listed.
-fn empty(root: &Path, keep: Option<&str>) -> io::Result<()> {
-    let mut nested = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            nested.push(entry.path());
-        } else if !kind.is_file() || keep.is_none_or(|name| entry.file_name() != name) {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    while let Some(dir) = nested.pop() {
-        make_accessible(&dir)?;
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                make_accessible(&entry.path())?;
-                let moved = root.join(Uuid::new_v4().to_string());
-                fs::rename(entry.path(), &moved)?;
-                nested.push(moved);
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        fs::remove_dir(dir)?;
-    }
-    Ok(())
-}
-
-fn make_accessible(_dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    fs::set_permissions(_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testutil::temp_dir;
-
-    #[test]
-    fn deep_tree_is_removed() {
-        let root = temp_dir();
-        fs::create_dir_all(root.join("tree")).unwrap();
-        for _ in 0..20_000 {
-            fs::create_dir(root.join("outer")).unwrap();
-            fs::rename(root.join("tree"), root.join("outer/tree")).unwrap();
-            fs::rename(root.join("outer"), root.join("tree")).unwrap();
-        }
-        remove_tree(&root).unwrap();
-        assert!(!root.exists());
-    }
+#[cfg(not(target_os = "linux"))]
+fn group_exists(_: i32) -> bool {
+    false
 }

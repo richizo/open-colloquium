@@ -4,7 +4,7 @@
 //! never opens a file inside it, and keeps only the login file between uses.
 
 use super::{
-    home::{in_config, remove_tree, PrivateHome},
+    home::{in_config, PrivateHome},
     process::{execute, inspect, interrupted, Finished, Spawn},
     proxy::{Hosts, Proxy},
     sandbox::{supported, Sandbox},
@@ -269,6 +269,7 @@ impl CliSpec {
                 port,
                 ..self.sandbox(home, binary)?
             },
+            group_file: None,
         })
     }
 
@@ -318,7 +319,10 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = remove_tree(&self.0);
+        #[cfg(target_os = "linux")]
+        let _ = super::tree::remove_tree(&self.0);
+        #[cfg(not(target_os = "linux"))]
+        let _ = fs::remove_dir(&self.0);
     }
 }
 
@@ -420,7 +424,16 @@ fn check(spec: &CliSpec, diagnosis: &mut Diagnosis) -> Result<(), String> {
 
     // An empty home is enough here, so the version is known even before the first login.
     let scratch = Scratch::new().map_err(|_| "no scratch directory could be created")?;
-    let version = status(spec, binary, scratch.path(), &["--version"])
+    let version = spec
+        .spawn(
+            binary,
+            scratch.path(),
+            scratch.path(),
+            &["--version"],
+            "",
+            None,
+        )
+        .and_then(|spawn| inspect(&spawn, CHECK_TIMEOUT, &CancelToken::default()).map_err(describe))
         .map_err(|error| format!("its version could not be read: {error}"))?;
     diagnosis.version = parse_version(&version.stdout)
         .filter(|_| version.success)
@@ -438,9 +451,9 @@ fn check(spec: &CliSpec, diagnosis: &mut Diagnosis) -> Result<(), String> {
     let home = PrivateHome::enter(&diagnosis.home, spec.agent, spec.login_file, || {
         started.elapsed() < LOCK_PATIENCE
     })?;
-    let login = status(spec, binary, home.path(), spec.login_args)
-        .map_err(|error| format!("its login could not be checked: {error}"))?;
-    diagnosis.subscription_login = (spec.is_subscription)(&login);
+    let cancel = CancelToken::default();
+    diagnosis.subscription_login = has_subscription(spec, binary, &home, CHECK_TIMEOUT, &cancel)
+        .map_err(|error| format!("its login could not be checked: {}", describe(error)))?;
     if !diagnosis.subscription_login {
         return Err(format!(
             "no subscription login was confirmed in {}. {help}",
@@ -450,14 +463,37 @@ fn check(spec: &CliSpec, diagnosis: &mut Diagnosis) -> Result<(), String> {
     Ok(())
 }
 
-fn status(spec: &CliSpec, binary: &Path, home: &Path, args: &[&str]) -> Result<Finished, String> {
-    let scratch = Scratch::new().map_err(|_| "no scratch directory could be created")?;
-    let spawn = spec.spawn(binary, home, scratch.path(), args, "", None)?;
-    inspect(&spawn, CHECK_TIMEOUT, &CancelToken::default()).map_err(|error| match error {
+fn describe(error: ProviderError) -> String {
+    match error {
         ProviderError::Failed(category) => category,
         ProviderError::Timeout => "timed out".into(),
         ProviderError::Cancelled => "cancelled".into(),
-    })
+    }
+}
+
+/// Runs the login status command. It writes to the home, which must be cleaned afterwards.
+fn has_subscription(
+    spec: &CliSpec,
+    binary: &Path,
+    home: &PrivateHome,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<bool, ProviderError> {
+    let failed = |category: &str| ProviderError::Failed(category.into());
+    let scratch = Scratch::new().map_err(|_| failed("scratch directory unavailable"))?;
+    let mut spawn = spec
+        .spawn(
+            binary,
+            home.path(),
+            scratch.path(),
+            spec.login_args,
+            "",
+            None,
+        )
+        .map_err(|_| failed("installation changed"))?;
+    spawn.group_file = Some(home.group_file());
+    let status = inspect(&spawn, timeout.min(CHECK_TIMEOUT), cancel)?;
+    Ok((spec.is_subscription)(&status))
 }
 
 /// A provider for a CLI that `diagnose` found usable.
@@ -539,6 +575,13 @@ impl Provider for CliProvider {
             (_, false) => ProviderError::Timeout,
             _ => failed("private home is not safe"),
         })?;
+        let left = || timeout.saturating_sub(started.elapsed());
+        // An earlier job could have replaced the login with another one.
+        if !has_subscription(&self.spec, &self.binary, &home, left(), cancel)? {
+            return Err(failed("login is not a subscription"));
+        }
+        home.clean()
+            .map_err(|_| failed("private home is not safe"))?;
         let (args, hosts) = match request.phase {
             Phase::Draft => (self.spec.draft_args, Hosts::AnyPublic),
             Phase::Review => {
@@ -548,7 +591,7 @@ impl Provider for CliProvider {
         };
         let scratch = Scratch::new().map_err(|_| failed("scratch directory unavailable"))?;
         let proxy = Proxy::start(hosts).map_err(|_| failed("proxy unavailable"))?;
-        let spawn = self
+        let mut spawn = self
             .spec
             .spawn(
                 &self.binary,
@@ -559,6 +602,7 @@ impl Provider for CliProvider {
                 Some(proxy.port()),
             )
             .map_err(|_| failed("installation changed"))?;
-        execute(&spawn, timeout.saturating_sub(started.elapsed()), cancel)
+        spawn.group_file = Some(home.group_file());
+        execute(&spawn, left(), cancel)
     }
 }

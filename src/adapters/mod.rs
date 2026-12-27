@@ -8,6 +8,8 @@ pub mod proxy;
 pub mod sandbox;
 #[cfg(target_os = "linux")]
 mod seccomp;
+#[cfg(target_os = "linux")]
+mod tree;
 
 pub use fake::{FakeBehavior, FakeProvider};
 

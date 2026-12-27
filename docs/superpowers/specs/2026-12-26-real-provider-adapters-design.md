@@ -106,12 +106,15 @@ Credentials are never copied. A CLI that needs the system keyring is disabled.
 
 Around every job and login check, the private home is locked and emptied except
 for the login file. Otherwise a hijacked CLI could leave text or instructions
-there for later jobs, phases and projects. The login file itself can still carry
-bytes, which is an accepted residual risk.
+there for later jobs, phases and projects. If the coordinator is killed, the home
+stays locked until the CLI's process group is gone. Accepted residual risk: the
+login file can still carry data in its content, size, mode and times.
 
-Before a real run, each CLI's login type must be confirmed as a subscription. An
-API key login, or a type that cannot be determined, disables that CLI. Overage
-billing configured on the owner's account is outside what the program can see.
+Before a real run and again before each job, each CLI's login type must be
+confirmed as a subscription. An API key login, or a type that cannot be
+determined, disables that CLI. A login replaced by another subscription is not
+noticed. Overage billing configured on the owner's account is outside what the
+program can see.
 
 ## Tool restrictions
 

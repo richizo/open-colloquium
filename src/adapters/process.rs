@@ -1,7 +1,7 @@
 //! Runs one confined child process with bounded time and output.
 
 use super::{sandbox::Sandbox, CancelToken, ProviderError};
-use std::{path::PathBuf, time::Duration};
+use std::{fs::File, path::PathBuf, sync::Arc, time::Duration};
 
 pub struct Spawn {
     pub program: PathBuf,
@@ -12,6 +12,9 @@ pub struct Spawn {
     /// Set after the inherited variables, so it can replace `HOME`. The proxy variables win.
     pub env: Vec<(String, String)>,
     pub sandbox: Sandbox,
+    /// Gets the child's process group, as a native `i32`, before the program starts. It outlives
+    /// this process, so a later one can tell whether descendants are left.
+    pub group_file: Option<Arc<File>>,
 }
 
 /// What a finished process printed. It may name the owner's account: never show or record it.
@@ -33,7 +36,10 @@ mod linux {
     use std::{
         env,
         io::{self, Read, Write},
-        os::unix::process::{CommandExt, ExitStatusExt},
+        os::{
+            fd::AsRawFd,
+            unix::process::{CommandExt, ExitStatusExt},
+        },
         process::{Child, Command, ExitStatus, Stdio},
         sync::{
             atomic::{AtomicBool, Ordering},
@@ -155,6 +161,20 @@ mod linux {
         if let Some(port) = sandbox.port {
             let proxy = format!("http://127.0.0.1:{port}");
             command.envs(PROXY_VARIABLES.map(|name| (name, &proxy)));
+        }
+        if let Some(file) = spawn.group_file.clone() {
+            // SAFETY: runs between fork and exec, and only makes system calls. The buffer is valid
+            // for its length. The child leads its own group, so its PID names the group.
+            unsafe {
+                command.pre_exec(move || {
+                    let group = libc::getpid().to_ne_bytes();
+                    let length = group.len();
+                    match libc::pwrite(file.as_raw_fd(), group.as_ptr().cast(), length, 0) {
+                        written if written == length as isize => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                });
+            }
         }
         confine(&mut command, &sandbox).map_err(|_| failed("sandbox unavailable"))?;
         Ok(command)

@@ -127,6 +127,7 @@ fn spawn_in(scratch: &Path, script: &str) -> Spawn {
             execute: loader().into_iter().chain(["/bin".into()]).collect(),
             port: None,
         },
+        group_file: None,
     }
 }
 

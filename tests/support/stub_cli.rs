@@ -6,8 +6,8 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     net::TcpStream,
-    os::unix::fs::{symlink, DirBuilderExt},
-    process::exit,
+    os::unix::fs::{symlink, DirBuilderExt, PermissionsExt},
+    process::{exit, Command, Stdio},
     thread,
     time::Duration,
 };
@@ -44,6 +44,10 @@ fn main() {
     };
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args == ["orphan"] {
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
     let check = matches!(args[..], ["--version"] | ["auth" | "login", "status"]);
     if check && env::var_os("HTTPS_PROXY").is_some() {
         println!("a check was given network access");
@@ -55,6 +59,13 @@ fn main() {
     match args[..] {
         ["--version"] => println!("{}", get("version")),
         ["auth" | "login", "status"] => {
+            let home = env::var("HOME").unwrap();
+            fs::write(format!("{home}/status-trace"), "x").unwrap();
+            let login = fs::read_to_string(format!("{home}/auth.json")).unwrap_or_default();
+            if login == "api-key" {
+                println!("Logged in using an API key");
+                return;
+            }
             println!("{}", get("login_out"));
             eprintln!("{}", get("login_err"));
             exit(get("login_exit").parse().unwrap_or(0));
@@ -96,6 +107,19 @@ fn answer<'a>(args: &[&str], get: &impl Fn(&str) -> &'a str) {
     if let Some((name, target)) = get("relink").split_once(':') {
         fs::remove_file(format!("{home}/{name}")).unwrap();
         symlink(target, format!("{home}/{name}")).unwrap();
+    }
+    if !get("lock_directories").is_empty() {
+        for dir in [".", &home] {
+            let dir = fs::File::open(dir).unwrap();
+            dir.set_permissions(fs::Permissions::from_mode(0)).unwrap();
+        }
+        println!("cwd {}", env::var("TMPDIR").unwrap());
+        return;
+    }
+    if !get("orphan").is_empty() {
+        let mut child = Command::new(env::current_exe().unwrap());
+        child.arg("orphan").stdin(Stdio::null());
+        child.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     }
     if !get("hang").is_empty() {
         fs::write(format!("{home}/started"), "x").unwrap();
