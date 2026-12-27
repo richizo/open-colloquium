@@ -7,7 +7,7 @@ use open_colloquium::{
         sandbox, FakeBehavior, FakeProvider, Provider,
     },
     artifacts::MAX_ARTIFACT_BYTES,
-    coordinator::{sanitize, Coordinator, RunOptions, RunReport},
+    coordinator::{phase_name, sanitize, Coordinator, RunOptions, RunReport},
     protocol::{AGENTS, MAX_ATTEMPTS},
 };
 use std::{
@@ -158,11 +158,13 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
     };
     ensure!(!interrupted(), "Stopped before any model call");
     let mut confirmed = true;
+    let mut max_calls = None;
     if !fake {
         let calls = c.planned_calls(project, &providers)?;
         let open = c.pending_calls(project)?;
-        println!("As things stand, this run makes up to {calls} model calls. Open drafts and reviews: {open}");
+        println!("This run makes up to {calls} model calls. Open drafts and reviews: {open}");
         confirmed = flags.confirm_model_calls;
+        max_calls = Some(calls);
         ensure!(
             confirmed || calls == 0,
             "This run would make up to {calls} model calls; add --confirm-model-calls to allow them"
@@ -176,6 +178,8 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
         let options = RunOptions {
             timeout: Duration::from_secs(flags.timeout.unwrap_or(timeout)),
             attempts_per_run,
+            max_calls,
+            on_start: |agent, phase| println!("Started: {agent} {}", phase_name(phase)),
         };
         c.run(project, &providers, options)?
     } else {
@@ -189,6 +193,9 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
         "Jobs: {} succeeded, {} failed",
         report.succeeded, report.failed
     );
+    for failure in &report.failures {
+        println!("Failed: {failure}");
+    }
     if report.complete {
         return Ok(());
     }
@@ -199,11 +206,11 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
     if interrupted() {
         println!("Stopped by a signal.");
     }
-    print_missing(db, project, fake, flags, &report.missing);
+    print_missing(db, project, flags, &report.missing);
     bail!("Run did not complete: some work is missing")
 }
 
-fn print_missing(db: &Path, project: &str, fake: bool, flags: &RunFlags, missing: &[String]) {
+fn print_missing(db: &Path, project: &str, flags: &RunFlags, missing: &[String]) {
     let program = env::args_os().next().unwrap_or("open-colloquium".into());
     let mut prefix = argument(&program.to_string_lossy());
     if db != Path::new(DEFAULT_DB) {
@@ -217,9 +224,6 @@ fn print_missing(db: &Path, project: &str, fake: bool, flags: &RunFlags, missing
         println!("  {prefix} {command}");
     }
     let mut again = format!("run {project}");
-    if !fake {
-        again += " --confirm-model-calls";
-    }
     if flags.allow_unverified_version {
         again += " --allow-unverified-version";
     }
@@ -227,8 +231,9 @@ fn print_missing(db: &Path, project: &str, fake: bool, flags: &RunFlags, missing
         again += &format!(" --timeout {timeout}");
     }
     println!(
-        "\nThen continue with the command below. It also retries failed jobs, up to \
-         {MAX_ATTEMPTS} attempts each over all runs:\n  {prefix} {again}"
+        "\nThen continue with the command below. In a real project it shows the number of model \
+         calls and asks for confirmation. Failed jobs are retried, up to {MAX_ATTEMPTS} attempts \
+         each over all runs:\n  {prefix} {again}"
     );
 }
 

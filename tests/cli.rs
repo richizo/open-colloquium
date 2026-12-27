@@ -99,7 +99,11 @@ fn bad_input_files() {
 fn fake_run() {
     let dir = workspace();
     let fake = ok(&dir, &["init", "--fake", "What?"]).trim().to_owned();
-    assert_eq!(ok(&dir, &["run", &fake]), "Jobs: 9 succeeded, 0 failed\n");
+    let stdout = ok(&dir, &["run", &fake]);
+    assert!(
+        stdout.ends_with("\nJobs: 9 succeeded, 0 failed\n"),
+        "{stdout}"
+    );
     ok(&dir, &["verify", &fake]);
 }
 
@@ -276,7 +280,29 @@ fn real_run_is_finished_with_the_printed_commands() {
             }
         }
         args = commands.last().unwrap().clone();
-        assert_eq!(args, run);
+        assert_eq!(args, run[..2]);
+        args.push(run[2].clone());
+
+        let starts: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with("Started: "))
+            .collect();
+        let expected = match calls {
+            2 => vec!["claude draft", "codex draft"],
+            _ => vec![
+                "claude review",
+                "claude review",
+                "codex review",
+                "codex review",
+            ],
+        };
+        assert_eq!(
+            starts,
+            expected
+                .iter()
+                .map(|job| format!("Started: {job}"))
+                .collect::<Vec<_>>()
+        );
     }
     // Nothing is left to confirm.
     let (success, _, stderr) = lab_run(&lab, &["run", &p]);
@@ -293,6 +319,10 @@ fn clis_are_checked_on_every_run() {
     let run = ["run", p.as_str(), "--confirm-model-calls"];
     let (_, stdout, _) = lab_run(&lab, &run);
     assert!(stdout.contains("1 succeeded, 1 failed"), "{stdout}");
+    assert!(
+        stdout.contains("Failed: claude draft: exit code 3\n"),
+        "{stdout}"
+    );
 
     // The owner logged out and updated in the meantime.
     lab.install("claude", &[("version", "9.9.9"), support::CLAUDE_OK[1]]);
@@ -304,7 +334,9 @@ fn clis_are_checked_on_every_run() {
     let allowed = [&run[..], &["--allow-unverified-version", "--timeout", "60"]].concat();
     let (_, stdout, _) = lab_run(&lab, &allowed);
     assert!(stdout.contains("1 succeeded, 0 failed"), "{stdout}");
-    assert_eq!(printed_commands(&stdout).last().unwrap(), &allowed);
+    // The next run announces its own number of calls, so it is not confirmed in advance.
+    let next = ["run", &p, "--allow-unverified-version", "--timeout", "60"];
+    assert_eq!(printed_commands(&stdout).last().unwrap(), &next);
 }
 
 #[cfg(target_os = "linux")]

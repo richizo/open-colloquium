@@ -24,12 +24,18 @@ pub struct RunOptions {
     pub timeout: Duration,
     /// Attempts per job in this run. `MAX_ATTEMPTS` also limits them over all runs.
     pub attempts_per_run: u32,
+    /// No job starts beyond this number, even if the owner's own submissions open more jobs.
+    pub max_calls: Option<usize>,
+    /// Told the agent and phase of each job that starts.
+    pub on_start: fn(&str, Phase),
 }
 
 #[derive(Debug, Default)]
 pub struct RunReport {
     pub succeeded: usize,
     pub failed: usize,
+    /// Agent, phase and category of each failure, each in one clean line.
+    pub failures: Vec<String>,
     /// All drafts and reviews are recorded.
     pub complete: bool,
     /// Arguments of the commands with which the owner can add the missing work of the current
@@ -153,6 +159,22 @@ fn missing_work(project: &str, state: &State) -> Vec<String> {
 fn failure(message: &str) -> FailureReason {
     let clean = sanitize(message);
     FailureReason::Error(clean.chars().take(MAX_REASON_CHARS).collect())
+}
+
+pub fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Draft => "draft",
+        Phase::Review => "review",
+    }
+}
+
+fn category(reason: &FailureReason) -> String {
+    match reason {
+        FailureReason::Error(text) => text.replace(['\n', '\t'], " "),
+        FailureReason::Timeout => "timed out".into(),
+        FailureReason::Oversized => "output too large".into(),
+        FailureReason::Interrupted => "interrupted".into(),
+    }
 }
 
 pub struct Coordinator {
@@ -371,10 +393,18 @@ impl Coordinator {
         ensure!(!self.state(project)?.cancelled, "Project is cancelled");
 
         let mut report = RunReport::default();
+        let mut calls = 0;
         for phase in [Phase::Draft, Phase::Review] {
             for job in open_jobs(&self.state(project)?, phase) {
                 if let Some(provider) = providers.get(&job.agent) {
-                    self.fill(project, job, provider.as_ref(), &options, &mut report)?;
+                    self.fill(
+                        project,
+                        job,
+                        provider.as_ref(),
+                        &options,
+                        &mut calls,
+                        &mut report,
+                    )?;
                 }
             }
         }
@@ -391,12 +421,14 @@ impl Coordinator {
         job: JobKey,
         provider: &dyn Provider,
         options: &RunOptions,
+        calls: &mut usize,
         report: &mut RunReport,
     ) -> Result<()> {
         for _ in 0..options.attempts_per_run {
             let state = self.state(project)?;
             let attempts = state.jobs.get(&job).map_or(0, |j| j.attempts);
-            let stopped = state.cancelled || interrupted();
+            let limited = options.max_calls.is_some_and(|max| *calls >= max);
+            let stopped = state.cancelled || interrupted() || limited;
             if stopped || state.filled(&job) || attempts >= MAX_ATTEMPTS {
                 return Ok(());
             }
@@ -413,6 +445,8 @@ impl Coordinator {
                 }
                 return Err(error);
             }
+            *calls += 1;
+            (options.on_start)(&job.agent, job.phase);
             let outcome = self.call(project, provider, &request, options.timeout)?;
             let limit = provider
                 .capabilities()
@@ -432,8 +466,11 @@ impl Coordinator {
             match failure {
                 None => report.succeeded += 1,
                 Some(reason) => {
+                    let phase = phase_name(job.phase);
+                    let line = format!("{} {phase}: {}", job.agent, category(&reason));
                     if !self.end_job(project, &job, reason)? {
                         report.failed += 1;
+                        report.failures.push(line);
                     }
                 }
             }
@@ -761,6 +798,8 @@ mod tests {
         RunOptions {
             timeout: Duration::from_millis(milliseconds),
             attempts_per_run,
+            max_calls: None,
+            on_start: |_, _| {},
         }
     }
 
@@ -974,6 +1013,62 @@ mod tests {
         c.submit(&p, "claude", "by hand").unwrap();
         let report = run_real(&c, &p, &providers);
         assert_eq!((report.succeeded, report.failed), (4, 2));
+    }
+
+    #[test]
+    fn run_never_exceeds_the_announced_calls() {
+        let (c, db) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let mut providers = scripted(&["claude", "codex"], unique);
+        let project = p.clone();
+        let hook = Box::new(move || {
+            // Also called for review jobs, where the duplicate submission is just rejected.
+            let other = Coordinator::open(&db).unwrap();
+            let _ = other.submit(&project, "antigravity", "by hand");
+        });
+        let answer = unique;
+        providers.insert("codex".into(), Box::new(Scripted { answer, hook }));
+        for (planned, total) in [(2, 2), (4, 6)] {
+            assert_eq!(c.planned_calls(&p, &providers).unwrap(), planned);
+            let options = RunOptions {
+                max_calls: Some(planned),
+                ..options(1000, 1)
+            };
+            let report = c.run(&p, &providers, options).unwrap();
+            assert_eq!((report.succeeded, report.complete), (planned, false));
+            assert_eq!(started(&c, &p).len(), total);
+            assert_eq!(report.missing[0].split(' ').next(), Some("review-packet"));
+        }
+    }
+
+    #[test]
+    fn failed_calls_count_towards_the_limit() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let options = RunOptions {
+            max_calls: Some(2),
+            ..options(1000, 3)
+        };
+        let report = c.run(&p, &scripted(&AGENTS, broken), options).unwrap();
+        assert_eq!(report.failed, 2);
+        assert_eq!(started(&c, &p).len(), 2);
+    }
+
+    #[test]
+    fn report_names_failed_jobs() {
+        let (c, _) = coordinator();
+        let p = drafted(&c);
+        let hostile = || Err(ProviderError::Failed(format!("{DIRTY}\nsecond line")));
+        let report = run_real(&c, &p, &scripted(&["claude"], hostile));
+        let expected = "claude review: a]0;tb  c second line";
+        assert_eq!(report.failures, [expected, expected]);
+        for (reason, text) in [
+            (FailureReason::Timeout, "timed out"),
+            (FailureReason::Oversized, "output too large"),
+            (FailureReason::Interrupted, "interrupted"),
+        ] {
+            assert_eq!(category(&reason), text);
+        }
     }
 
     #[test]
