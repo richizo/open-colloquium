@@ -956,7 +956,11 @@ mod tests {
         ) -> Result<String, ProviderError> {
             // One reviewer's two reviews must differ, so the output depends on the prompt.
             let digest = Sha256::digest(request.prompt.as_bytes());
-            Ok(format!("{DIRTY}{}-{digest:x}", self.0))
+            Ok(format!(
+                "{DIRTY}{}-{}",
+                self.0,
+                crate::artifacts::hex(&digest)
+            ))
         }
     }
 

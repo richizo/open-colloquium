@@ -1,7 +1,10 @@
 //! Deterministic provider for fake projects and tests. No model is called.
 
 use super::{CancelToken, Capabilities, Provider, ProviderError, Request};
-use crate::{artifacts::MAX_ARTIFACT_BYTES, protocol::ProviderInfo};
+use crate::{
+    artifacts::{hex, MAX_ARTIFACT_BYTES},
+    protocol::ProviderInfo,
+};
 use sha2::{Digest, Sha256};
 use std::{
     sync::atomic::{AtomicU32, Ordering},
@@ -75,7 +78,7 @@ impl Provider for FakeProvider {
             }
             FakeBehavior::Succeed | FakeBehavior::FailTimes(_) => {}
         }
-        let digest = format!("{:x}", Sha256::digest(request.prompt.as_bytes()));
+        let digest = hex(&Sha256::digest(request.prompt.as_bytes()));
         Ok(format!(
             "Fake output, variant {}. Reference: {}",
             self.variant,
