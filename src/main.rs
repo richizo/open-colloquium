@@ -132,6 +132,11 @@ fn main() -> Result<()> {
                 "Jobs: {} succeeded, {} failed",
                 report.succeeded, report.failed
             );
+            ensure!(
+                report.complete,
+                "Run did not complete: the project was cancelled or a job used all its attempts; \
+                 submit the missing work by hand"
+            );
         }
         Command::Cancel { project } => c.cancel(&project)?,
         Command::Verify { project } => {

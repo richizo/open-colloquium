@@ -11,6 +11,6 @@
 *.db
 *.db-*
 .claude/settings.local.json
-/artifacts/
+artifacts/
 *.sqlite.lock
 *.db.lock

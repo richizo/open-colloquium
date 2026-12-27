@@ -49,7 +49,7 @@ The coordinator is the sole owner of the identity map. Agents receive only
 phase-specific inputs and approved artifacts, not direct database access.
 SQLite stores the event log, the only source of protocol state. The artifact
 store next to it holds drafts and reviews. The hash chain detects corruption and
-naive edits, but not someone with write access who rewrites the whole chain or
+naive edits (every read checks it), but not someone with write access who rewrites the whole chain or
 removes its newest events. Backups, encryption and OS-enforced workspace
 isolation are hardening goals, not guarantees.
 

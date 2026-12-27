@@ -75,7 +75,8 @@ pub(crate) fn private_file() -> fs::OpenOptions {
 }
 
 fn refuse_legacy(path: &Path) -> Result<()> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // Read-write so that SQLite can roll back the journal a crash leaves behind.
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let legacy: bool = db.query_row(
         "SELECT count(*) > 0 FROM sqlite_master WHERE type='table' AND name='projects'",
         [],
@@ -108,7 +109,25 @@ fn records(db: &Connection, project: &str) -> Result<Vec<Record>> {
             hash: row.get(8)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let records = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    check_chain(&records)?;
+    Ok(records)
+}
+
+/// Sequence numbers must be contiguous and every hash must cover its predecessor.
+fn check_chain(records: &[Record]) -> Result<()> {
+    let mut prev_hash = "";
+    for (seq, record) in (1..).zip(records) {
+        ensure!(
+            record.seq == seq
+                && record.prev_hash == prev_hash
+                && record.hash == record.compute_hash(),
+            "Hash chain broken at seq {}",
+            record.seq
+        );
+        prev_hash = &record.hash;
+    }
+    Ok(())
 }
 
 impl EventStore {
@@ -201,20 +220,9 @@ impl EventStore {
         Ok(events)
     }
 
-    /// Checks sequence numbers and the hash chain of one project.
+    /// Checks the hash chain of one project and that every event can be read.
     pub fn verify(&self, project: &str) -> Result<()> {
-        let mut prev_hash = String::new();
-        for (index, record) in records(&self.db, project)?.iter().enumerate() {
-            ensure!(
-                record.seq == index as i64 + 1
-                    && record.prev_hash == prev_hash
-                    && record.hash == record.compute_hash(),
-                "Hash chain broken at seq {}",
-                record.seq
-            );
-            record.event()?;
-            prev_hash.clone_from(&record.hash);
-        }
+        self.load(project)?;
         Ok(())
     }
 }
@@ -223,6 +231,7 @@ impl EventStore {
 mod tests {
     use super::*;
     use crate::testutil::temp_dir;
+    use rusqlite::params;
 
     fn created(question: &str) -> Vec<Event> {
         vec![Event::ProjectCreated {
@@ -317,5 +326,48 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn crash_during_commit_is_recovered() {
+        let dir = temp_dir();
+        let path = dir.join("db.sqlite");
+        store_with_event(&path);
+        // Copying the database and journal of an open, spilled transaction is what a kill leaves.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA cache_size=1; BEGIN IMMEDIATE;")
+            .unwrap();
+        for seq in 2..200 {
+            db.execute(
+                "INSERT INTO events VALUES ('a',?1,'k',1,'x',?2,'t','p','h')",
+                params![seq, "y".repeat(2000)],
+            )
+            .unwrap();
+        }
+        let crashed = dir.join("crashed.sqlite");
+        std::fs::copy(&path, &crashed).unwrap();
+        std::fs::copy(
+            dir.join("db.sqlite-journal"),
+            dir.join("crashed.sqlite-journal"),
+        )
+        .unwrap();
+        let store = EventStore::open(&crashed).unwrap();
+        assert_eq!(store.load("a").unwrap(), created("Q"));
+    }
+
+    #[test]
+    fn broken_chain_blocks_reads_and_writes() {
+        let path = temp_dir().join("db.sqlite");
+        let store = store_with_event(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER events_no_update;
+                 UPDATE events SET actor = 'someone';",
+            )
+            .unwrap();
+        assert!(store.load("a").is_err());
+        let result = store.execute("a", "director", |_| Ok(created("again")));
+        assert!(result.unwrap_err().to_string().contains("seq 1"));
     }
 }
