@@ -17,19 +17,17 @@ flowchart TD
     R --> F[Auditable synthesis]
 ```
 
-## Planned modules
+## Modules
 
-- protocol: phase transitions and quorum rules
-- storage: migrations, events, transactional barriers and immutable artifacts
-- adapters: process lifecycle, streaming, cancellation and allowed capabilities
-- herdr: versioned automation backend
-- evidence: hashed manifest and redacted distribution
-- review: randomized alias mapping and packet construction
-- reporting: provenance, dissent and synthesis
-- policy: budget, permission and workspace boundaries
+- protocol: events, replay and decisions; no I/O
+- store: hash-chained, append-only SQLite event log
+- artifacts: content-addressed draft and review files
+- adapters: provider trait, cancellation and the fake provider
+- coordinator: use cases, packet construction and job execution
 
-The current scaffold combines protocol and persistence in src/lib.rs to keep the
-first implementation small. Refactor into modules after tests pass.
+Planned: herdr (automation backend), evidence (manifest and redacted
+distribution), reporting (provenance, dissent and synthesis) and policy (budget,
+permission and workspace boundaries).
 
 ## Reference projects
 
