@@ -4,6 +4,9 @@ use std::path::Path;
 use uuid::Uuid;
 
 pub mod protocol;
+pub mod store;
+#[cfg(test)]
+mod testutil;
 
 pub const AGENTS: [&str; 3] = ["claude", "codex", "antigravity"];
 
