@@ -104,6 +104,11 @@ settings or hooks. Each CLI has a private home under
 `~/.config/open-colloquium/`, with its own one-time login done by the owner.
 Credentials are never copied. A CLI that needs the system keyring is disabled.
 
+Around every job and login check, the private home is locked and emptied except
+for the login file. Otherwise a hijacked CLI could leave text or instructions
+there for later jobs, phases and projects. The login file itself can still carry
+bytes, which is an accepted residual risk.
+
 Before a real run, each CLI's login type must be confirmed as a subscription. An
 API key login, or a type that cannot be determined, disables that CLI. Overage
 billing configured on the owner's account is outside what the program can see.

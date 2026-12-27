@@ -51,7 +51,7 @@ impl Frame {
 
 /// Strips terminal escapes and bidi overrides, which would let participant text
 /// rewrite what the reader of a packet or terminal sees.
-fn sanitize(body: &str) -> String {
+pub fn sanitize(body: &str) -> String {
     body.chars()
         .filter(|&c| {
             matches!(c, '\n' | '\t')

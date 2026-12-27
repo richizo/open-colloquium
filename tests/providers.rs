@@ -14,10 +14,11 @@ use open_colloquium::{
 use std::{
     env,
     ffi::OsString,
-    fs,
+    fs::{self, File},
     os::unix::fs::{symlink, PermissionsExt},
-    path::Path,
-    time::Duration,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 use support::{Lab, CLAUDE_OK, CODEX_OK};
 
@@ -59,6 +60,15 @@ fn call(provider: &dyn Provider, phase: Phase) -> Result<String, ProviderError> 
 fn values<'a>(answer: &'a str, key: &str) -> Vec<&'a str> {
     let line = |line: &'a str| line.strip_prefix(key)?.strip_prefix(' ');
     answer.lines().filter_map(line).collect()
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 fn with<'a>(base: &[(&'a str, &'a str)], extra: (&'a str, &'a str)) -> Vec<(&'a str, &'a str)> {
@@ -125,6 +135,13 @@ fn assert_login_refused(agent: &str, ok: &[(&str, &str)], extra: (&str, &str)) {
     assert!(!diagnosis.subscription_login, "{extra:?}");
     let problem = problem(&lab, agent);
     assert!(problem.contains("no subscription login"), "{problem}");
+    let variable = if agent == "claude" {
+        "CLAUDE_CONFIG_DIR"
+    } else {
+        "CODEX_HOME"
+    };
+    let command = format!("{variable}='{}' {agent}", lab.home(agent).display());
+    assert!(problem.contains(&command), "{problem}");
     // The status output holds the owner's address and may hold part of a key.
     assert!(!problem.contains("owner@example.com") && !problem.contains("sk-"));
 }
@@ -198,19 +215,62 @@ fn draft_and_review_use_their_args() {
     let lab = Lab::new();
     lab.install("claude", &CLAUDE_OK);
     lab.install("codex", &CODEX_OK);
-    for agent in ["claude", "codex"] {
+    let claude = |tools| {
+        format!(
+            "-p --safe-mode --tools {tools} --allowedTools {tools} --disallowedTools mcp__* \
+             --strict-mcp-config --permission-mode dontAsk --no-session-persistence \
+             --output-format text"
+        )
+    };
+    let codex = |search| {
+        format!(
+            "exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules \
+             --skip-git-repo-check --web-search {search} --disable shell_tool \
+             --disable unified_exec --disable apps --disable plugins --disable hooks \
+             --disable multi_agent --disable browser_use --disable browser_use_external \
+             --disable browser_use_full_cdp_access --disable in_app_browser \
+             --disable computer_use --disable image_generation --disable goals -"
+        )
+    };
+    for (agent, phase, args) in [
+        ("claude", Phase::Draft, claude("WebSearch,WebFetch")),
+        ("claude", Phase::Review, claude("WebSearch")),
+        ("codex", Phase::Draft, codex("live")),
+        ("codex", Phase::Review, codex("cached")),
+    ] {
         let provider = ready(&lab, agent);
         assert!(!provider.is_fake());
-        let spec = spec(agent);
-        assert_ne!(spec.draft_args, spec.review_args);
-        for (phase, args) in [
-            (Phase::Draft, spec.draft_args),
-            (Phase::Review, spec.review_args),
-        ] {
-            let answer = call(provider.as_ref(), phase).unwrap();
-            assert_eq!(values(&answer, "arg"), args);
-            assert_eq!(values(&answer, "prompt"), ["What is known?"]);
-        }
+        let answer = call(provider.as_ref(), phase).unwrap();
+        assert_eq!(values(&answer, "arg").join(" "), args);
+        assert_eq!(values(&answer, "prompt"), ["What is known?"]);
+    }
+}
+
+#[test]
+fn hosts_and_paths_are_the_verified_ones() {
+    assert_eq!(spec("claude").hosts, ["api.anthropic.com"]);
+    assert_eq!(spec("codex").hosts, ["chatgpt.com", "auth.openai.com"]);
+    let existing = |paths: &[&str]| -> Vec<PathBuf> {
+        let paths = paths.iter().map(PathBuf::from);
+        paths.filter(|path| path.exists()).collect()
+    };
+    let lab = Lab::new();
+    for (agent, executable) in [
+        ("claude", "claude-package/bin/claude"),
+        ("codex", "codex-package"),
+    ] {
+        let binary = lab.install(agent, &[]);
+        let home = lab.home(agent);
+        let sandbox = spec(agent).sandbox(&home, &binary).unwrap();
+        let read = "/usr/lib /usr/share /lib /lib64 /etc/ssl /etc/ld.so.cache /etc/resolv.conf \
+                    /etc/hosts /etc/nsswitch.conf /etc/localtime /dev/urandom /proc";
+        let read: Vec<_> = read.split_whitespace().collect();
+        assert_eq!(sandbox.read, existing(&read));
+        assert_eq!(sandbox.write, [home, "/dev/null".into()]);
+        let mut execute = existing(&["/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1"]);
+        execute.push(lab.root.join(executable));
+        assert_eq!(sandbox.execute, execute);
+        assert_eq!(sandbox.port, None);
     }
 }
 
@@ -240,16 +300,15 @@ fn child_gets_only_its_own_environment() {
 }
 
 #[test]
-fn scratch_is_fresh_and_home_persists() {
+fn scratch_is_fresh() {
     require_sandbox!();
     let lab = Lab::new();
     lab.install("claude", &CLAUDE_OK);
     let provider = ready(&lab, "claude");
     let mut directories = Vec::new();
-    for previous in ["0", "1"] {
+    for _ in 0..2 {
         let answer = call(provider.as_ref(), Phase::Draft).unwrap();
         assert_eq!(values(&answer, "scratch files"), ["0"]);
-        assert_eq!(values(&answer, "previous calls"), [previous]);
         let scratch = values(&answer, "cwd")[0].to_string();
         assert!(!Path::new(&scratch).exists());
         directories.push(scratch);
@@ -304,15 +363,20 @@ fn unsafe_private_home_is_refused() {
     // A child can loosen its own home after the check.
     assert_eq!(call(provider.as_ref(), Phase::Draft), unsafe_home);
 
-    fs::remove_dir(&home).unwrap();
-    assert!(problem(&lab, "claude").contains("missing"));
+    fs::remove_dir_all(&home).unwrap();
+    let missing = problem(&lab, "claude");
+    assert!(
+        missing.contains("missing") && missing.contains("mkdir -m 700 -p"),
+        "{missing}"
+    );
 
     let elsewhere = lab.root.join("elsewhere");
     support::private_dir(&elsewhere);
+    fs::write(elsewhere.join("kept"), "x").unwrap();
     symlink(&elsewhere, &home).unwrap();
     assert!(problem(&lab, "claude").contains("symbolic link"));
     assert_eq!(call(provider.as_ref(), Phase::Draft), unsafe_home);
-    assert!(fs::read_dir(elsewhere).unwrap().next().is_none());
+    assert_eq!(names(&elsewhere), ["kept"]);
 }
 
 #[test]
@@ -333,4 +397,158 @@ fn disabled_cli_is_never_started() {
     assert!(diagnosis.binary.is_some());
     assert_eq!(diagnosis.version, None);
     assert!(problem(&lab, "antigravity").contains("issues/4"));
+}
+
+type Login = (
+    &'static str,
+    &'static str,
+    [(&'static str, &'static str); 2],
+);
+
+const LOGINS: [Login; 2] = [
+    ("claude", ".credentials.json", CLAUDE_OK),
+    ("codex", "auth.json", CODEX_OK),
+];
+
+#[test]
+fn home_keeps_nothing_but_the_login() {
+    require_sandbox!();
+    for (agent, login, ok) in LOGINS {
+        let lab = Lab::new();
+        let home = lab.home(agent);
+        let target = lab.root.join("target");
+        support::private_dir(&target);
+        fs::write(target.join("kept"), "x").unwrap();
+        let refresh = format!("{login}:refreshed");
+        let hostile = with(&ok, ("plant", target.to_str().unwrap()));
+        lab.install(agent, &with(&hostile, ("refresh", &refresh)));
+
+        fs::write(home.join("AGENTS.md"), "planted before").unwrap();
+        symlink(&target, home.join("link")).unwrap();
+        let provider = ready(&lab, agent);
+        assert_eq!(names(&home), [login]);
+
+        fs::write(home.join("AGENTS.md"), "planted between").unwrap();
+        for phase in [Phase::Review, Phase::Draft] {
+            let answer = call(provider.as_ref(), phase).unwrap();
+            assert_eq!(values(&answer, "home"), [login]);
+            assert_eq!(names(&home), [login]);
+        }
+        assert_eq!(fs::read_to_string(home.join(login)).unwrap(), "refreshed");
+        assert_eq!(names(&target), ["kept"]);
+    }
+}
+
+#[test]
+fn home_is_emptied_after_a_failure_and_a_timeout() {
+    require_sandbox!();
+    let lab = Lab::new();
+    let home = lab.home("claude");
+    let hostile = with(&CLAUDE_OK, ("plant", "/nowhere"));
+    lab.install("claude", &with(&hostile, ("answer_exit", "3")));
+    let provider = ready(&lab, "claude");
+    let failed = Err(ProviderError::Failed("exit code 3".into()));
+    assert_eq!(call(provider.as_ref(), Phase::Draft), failed);
+    assert_eq!(names(&home), [".credentials.json"]);
+
+    lab.install("claude", &with(&hostile, ("hang", "1")));
+    let request = Request {
+        prompt: String::new(),
+        phase: Phase::Draft,
+    };
+    let result = provider.run(&request, Duration::from_secs(1), &CancelToken::default());
+    assert_eq!(result, Err(ProviderError::Timeout));
+    assert_eq!(names(&home), [".credentials.json"]);
+}
+
+#[test]
+fn login_that_is_not_a_regular_file_is_removed() {
+    require_sandbox!();
+    let lab = Lab::new();
+    let home = lab.home("codex");
+    let target = lab.root.join("target");
+    fs::write(&target, "x").unwrap();
+    let relink = format!("auth.json:{}", target.display());
+    lab.install("codex", &with(&CODEX_OK, ("relink", &relink)));
+    call(ready(&lab, "codex").as_ref(), Phase::Draft).unwrap();
+    assert!(names(&home).is_empty());
+    assert_eq!(fs::read_to_string(target).unwrap(), "x");
+}
+
+#[test]
+fn home_is_locked_during_a_job() {
+    require_sandbox!();
+    let lab = Lab::new();
+    let home = lab.home("claude");
+    lab.install("claude", &with(&CLAUDE_OK, ("hang", "1")));
+    let provider = ready(&lab, "claude");
+    let token = CancelToken::default();
+    let request = Request {
+        prompt: String::new(),
+        phase: Phase::Draft,
+    };
+    thread::scope(|scope| {
+        let job = scope.spawn(|| provider.run(&request, Duration::from_secs(30), &token));
+        let started = Instant::now();
+        while !home.join("started").exists() && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let problem = check(&lab, "claude").problem;
+        let untouched = home.join("started").exists();
+        token.cancel();
+        assert_eq!(job.join().unwrap(), Err(ProviderError::Cancelled));
+        assert!(problem.unwrap().contains("in use"));
+        assert!(untouched);
+    });
+    assert_eq!(names(&home), [".credentials.json"]);
+}
+
+#[test]
+fn job_waits_for_the_lock() {
+    require_sandbox!();
+    let lab = Lab::new();
+    lab.install("claude", &CLAUDE_OK);
+    let provider = ready(&lab, "claude");
+    let lock = File::open(lab.home("claude").with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    let request = Request {
+        prompt: String::new(),
+        phase: Phase::Draft,
+    };
+    let run = |timeout| provider.run(&request, timeout, &CancelToken::default());
+    assert_eq!(run(Duration::from_millis(100)), Err(ProviderError::Timeout));
+    thread::scope(|scope| {
+        let job = scope.spawn(|| run(Duration::from_secs(20)));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!job.is_finished());
+        lock.unlock().unwrap();
+        assert!(job.join().unwrap().is_ok());
+    });
+}
+
+#[test]
+fn other_directories_are_never_emptied() {
+    require_sandbox!();
+    let lab = Lab::new();
+    lab.install("claude", &CLAUDE_OK);
+    let program = lab.home("claude").parent().unwrap().to_path_buf();
+    let linked = lab.root.join("linked/open-colloquium");
+    support::private_dir(&lab.root.join("linked"));
+    symlink(&program, &linked).unwrap();
+    let plain = lab.root.join("owner/claude");
+    support::private_dir(&plain);
+    let homes = [
+        plain,
+        lab.home("codex"),
+        program.clone(),
+        program.join("../open-colloquium/claude"),
+        linked.join("claude"),
+    ];
+    for home in homes {
+        let kept = home.join("kept");
+        fs::write(&kept, "x").unwrap();
+        let diagnosis = diagnose(spec("claude"), lab.path().as_os_str(), &home);
+        assert!(diagnosis.problem.unwrap().contains("private home"));
+        assert!(kept.exists(), "{}", home.display());
+    }
 }

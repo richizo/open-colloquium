@@ -135,6 +135,21 @@ fn doctor_lists_all_three() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn doctor_prints_no_control_characters() {
+    let mut lab = support::Lab::new();
+    let plain = lab.root.clone();
+    lab.root = plain.join("a\u{1b}[2J\nstatus fake\u{202e}");
+    support::private_dir(&lab.root);
+    support::private_dir(&lab.path());
+    lab.install("claude", &support::CLAUDE_OK);
+    let output = doctor(&lab, None);
+    lab.root = plain;
+    assert!(!output.contains(['\u{1b}', '\u{202e}']), "{output:?}");
+    assert!(!output.lines().any(|line| line.starts_with("status fake")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn doctor_reports_an_upstream_proxy() {
     let lab = support::Lab::new();
     lab.install("claude", &support::CLAUDE_OK);

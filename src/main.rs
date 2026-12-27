@@ -7,7 +7,7 @@ use open_colloquium::{
         sandbox, FakeBehavior, FakeProvider, Provider,
     },
     artifacts::MAX_ARTIFACT_BYTES,
-    coordinator::Coordinator,
+    coordinator::{sanitize, Coordinator},
     protocol::AGENTS,
 };
 use std::{
@@ -117,10 +117,17 @@ fn doctor() -> Result<()> {
     Ok(())
 }
 
+/// Paths come from the environment and could rewrite what the terminal shows.
+fn one_line(text: &str) -> String {
+    sanitize(text).replace(['\n', '\t'], " ")
+}
+
 fn print_diagnosis(diagnosis: &Diagnosis) {
     let verified = diagnosis.verified_version;
     let binary = diagnosis.binary.as_ref();
-    let binary = binary.map_or("not found".into(), |path| path.display().to_string());
+    let binary = binary.map_or("not found".into(), |path| {
+        one_line(&path.display().to_string())
+    });
     let version = match &diagnosis.version {
         Some(version) if diagnosis.is_verified_version() => format!("{version} (verified)"),
         Some(version) => format!("{version} (not verified; the verified version is {verified})"),
@@ -131,14 +138,14 @@ fn print_diagnosis(diagnosis: &Diagnosis) {
         false => "not confirmed",
     };
     let status = match &diagnosis.problem {
-        Some(problem) => problem.as_str(),
+        Some(problem) => &one_line(problem),
         None if diagnosis.is_verified_version() => "ready",
         None => "not usable by default: the version is not verified",
     };
     println!(
         "\n{}\n  binary: {binary}\n  version: {version}\n  private home: {}\n  login: {login}\n  status: {status}",
         diagnosis.agent,
-        diagnosis.home.display()
+        one_line(&diagnosis.home.display().to_string())
     );
 }
 

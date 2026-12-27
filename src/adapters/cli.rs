@@ -1,10 +1,11 @@
 //! The agent CLIs: how each one is found, checked, confined and called.
 //!
-//! Each CLI has a private home that it can write to, so nothing in it is trusted: this module
-//! checks the directory itself and never opens a file inside it.
+//! Each CLI has a private home that it can write to, so nothing in it is trusted: this program
+//! never opens a file inside it, and keeps only the login file between uses.
 
 use super::{
-    process::{execute, inspect, Finished, Spawn},
+    home::{in_config, remove_tree, PrivateHome},
+    process::{execute, inspect, interrupted, Finished, Spawn},
     proxy::{Hosts, Proxy},
     sandbox::{supported, Sandbox},
     CancelToken, Capabilities, Provider, ProviderError, Request,
@@ -18,11 +19,13 @@ use std::{
     ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a check waits while another process uses the private home.
+const LOCK_PATIENCE: Duration = Duration::from_secs(2);
 const MAX_VERSION_BYTES: usize = 64;
 
 // Claude Code is a Bun program, which aborts unless it can read all of /proc.
@@ -66,6 +69,10 @@ pub struct CliSpec {
     pub login_args: &'static [&'static str],
     /// Whether the output of `login_args` confirms a subscription. Any doubt means no.
     pub is_subscription: fn(&Finished) -> bool,
+    /// The only file in the private home that is kept between uses.
+    pub login_file: &'static str,
+    /// What the owner runs once to log in.
+    pub login_command: &'static str,
     /// Names the private home in addition to `HOME`.
     pub home_variable: Option<&'static str>,
     pub env: &'static [(&'static str, &'static str)],
@@ -151,6 +158,8 @@ pub const SPECS: [CliSpec; 3] = [
         hosts: &["api.anthropic.com"],
         login_args: &["auth", "status"],
         is_subscription: claude_subscription,
+        login_file: ".credentials.json",
+        login_command: "claude auth login",
         home_variable: Some("CLAUDE_CONFIG_DIR"),
         env: &[
             ("DISABLE_TELEMETRY", "1"),
@@ -168,6 +177,8 @@ pub const SPECS: [CliSpec; 3] = [
         hosts: &["chatgpt.com", "auth.openai.com"],
         login_args: &["login", "status"],
         is_subscription: codex_subscription,
+        login_file: "auth.json",
+        login_command: "codex login",
         home_variable: Some("CODEX_HOME"),
         env: &[],
         package_marker: Some("codex-package.json"),
@@ -182,6 +193,8 @@ pub const SPECS: [CliSpec; 3] = [
         hosts: &[],
         login_args: &[],
         is_subscription: |_| false,
+        login_file: "",
+        login_command: "",
         home_variable: None,
         env: &[],
         package_marker: None,
@@ -258,6 +271,19 @@ impl CliSpec {
             },
         })
     }
+
+    fn login_help(&self, home: &Path) -> String {
+        let quote =
+            |path: &Path| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
+        let parent = home.parent().unwrap_or(home);
+        let variable = self.home_variable.unwrap_or("HOME");
+        format!(
+            "To log in once, run: mkdir -m 700 -p {} {home} && {variable}={home} {}",
+            quote(parent),
+            self.login_command,
+            home = quote(home),
+        )
+    }
 }
 
 /// Without the marker, a binary in `~/bin` or `/usr/bin` would open the home directory or all
@@ -292,7 +318,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = remove_tree(&self.0);
     }
 }
 
@@ -303,29 +329,7 @@ pub fn private_home(agent: &str) -> Option<PathBuf> {
         path.is_absolute().then_some(path)
     };
     let config = absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))?;
-    Some(config.join("open-colloquium").join(agent))
-}
-
-fn check_home(home: &Path) -> Result<(), String> {
-    let shown = home.display();
-    let metadata = match fs::symlink_metadata(home) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(format!("the private home {shown} is missing"));
-        }
-        Err(_) => return Err(format!("the private home {shown} cannot be checked")),
-    };
-    if metadata.is_symlink() {
-        return Err(format!("the private home {shown} is a symbolic link"));
-    }
-    if !metadata.is_dir() {
-        return Err(format!("the private home {shown} is not a directory"));
-    }
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::mode(&metadata) & 0o777 != 0o700 {
-        return Err(format!("the private home {shown} must have mode 0700"));
-    }
-    Ok(())
+    Some(in_config(&config, agent))
 }
 
 /// The first executable file with this name, with links resolved. Relative entries are skipped:
@@ -384,7 +388,7 @@ impl Diagnosis {
 }
 
 /// Runs the CLI's version and login status commands, confined and without network. No model is
-/// called. `home` is the CLI's private home.
+/// called. `home` is the CLI's private home, which is emptied except for the login file.
 pub fn diagnose(spec: &CliSpec, env_path: &OsStr, home: &Path) -> Diagnosis {
     let mut diagnosis = Diagnosis {
         agent: spec.agent,
@@ -425,15 +429,22 @@ fn check(spec: &CliSpec, diagnosis: &mut Diagnosis) -> Result<(), String> {
         return Err("its version could not be read".into());
     }
 
-    let home = &diagnosis.home;
-    check_home(home)?;
-    let login = status(spec, binary, home, spec.login_args)
+    let help = spec.login_help(&diagnosis.home);
+    if !diagnosis.home.exists() {
+        let home = diagnosis.home.display();
+        return Err(format!("the private home {home} is missing. {help}"));
+    }
+    let started = Instant::now();
+    let home = PrivateHome::enter(&diagnosis.home, spec.agent, spec.login_file, || {
+        started.elapsed() < LOCK_PATIENCE
+    })?;
+    let login = status(spec, binary, home.path(), spec.login_args)
         .map_err(|error| format!("its login could not be checked: {error}"))?;
     diagnosis.subscription_login = (spec.is_subscription)(&login);
     if !diagnosis.subscription_login {
         return Err(format!(
-            "no subscription login was confirmed in {}",
-            home.display()
+            "no subscription login was confirmed in {}. {help}",
+            home.path().display()
         ));
     }
     Ok(())
@@ -517,8 +528,17 @@ impl Provider for CliProvider {
     ) -> Result<String, ProviderError> {
         // Errors end up in the event log, so they carry a category and no path.
         let failed = |category: &str| ProviderError::Failed(category.into());
-        // An earlier call may have changed the mode of its own home.
-        check_home(&self.home).map_err(|_| failed("private home is not safe"))?;
+        let started = Instant::now();
+        let stopped = || cancel.is_cancelled() || interrupted();
+        let in_time = || started.elapsed() < timeout;
+        let home = PrivateHome::enter(&self.home, self.spec.agent, self.spec.login_file, || {
+            in_time() && !stopped()
+        })
+        .map_err(|_| match (stopped(), in_time()) {
+            (true, _) => ProviderError::Cancelled,
+            (_, false) => ProviderError::Timeout,
+            _ => failed("private home is not safe"),
+        })?;
         let (args, hosts) = match request.phase {
             Phase::Draft => (self.spec.draft_args, Hosts::AnyPublic),
             Phase::Review => {
@@ -532,13 +552,13 @@ impl Provider for CliProvider {
             .spec
             .spawn(
                 &self.binary,
-                &self.home,
+                home.path(),
                 scratch.path(),
                 args,
                 &request.prompt,
                 Some(proxy.port()),
             )
             .map_err(|_| failed("installation changed"))?;
-        execute(&spawn, timeout, cancel)
+        execute(&spawn, timeout.saturating_sub(started.elapsed()), cancel)
     }
 }

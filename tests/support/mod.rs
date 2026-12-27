@@ -76,6 +76,8 @@ impl Lab {
         for agent in ["claude", "codex", "antigravity"] {
             private_dir(&lab.home(agent));
         }
+        fs::write(lab.home("claude").join(".credentials.json"), "login").unwrap();
+        fs::write(lab.home("codex").join("auth.json"), "login").unwrap();
         lab
     }
 

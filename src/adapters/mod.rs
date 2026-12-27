@@ -2,6 +2,7 @@
 
 pub mod cli;
 mod fake;
+mod home;
 pub mod process;
 pub mod proxy;
 pub mod sandbox;

@@ -6,7 +6,10 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     net::TcpStream,
+    os::unix::fs::{symlink, DirBuilderExt},
     process::exit,
+    thread,
+    time::Duration,
 };
 
 const MARKER: &[u8] = b"\n#stub-config\n";
@@ -56,11 +59,51 @@ fn main() {
             eprintln!("{}", get("login_err"));
             exit(get("login_exit").parse().unwrap_or(0));
         }
-        _ => answer(&args, get("read"), get("connect")),
+        _ => answer(&args, &get),
     }
 }
 
-fn answer(args: &[&str], read: &str, connect: &str) {
+/// Leaves traces of every kind in the private home, as a hijacked CLI could.
+fn plant(home: &str, target: &str) {
+    for name in ["AGENTS.md", "settings.json", ".hidden"] {
+        fs::write(format!("{home}/{name}"), "planted").unwrap();
+    }
+    fs::create_dir_all(format!("{home}/nested/deep")).unwrap();
+    fs::write(format!("{home}/nested/deep/file"), "planted").unwrap();
+    symlink(target, format!("{home}/link")).unwrap();
+    symlink(target, format!("{home}/nested/link")).unwrap();
+    // Cannot be listed, so a plain recursive removal fails on it.
+    let mut locked = fs::DirBuilder::new();
+    locked.mode(0).create(format!("{home}/nested/locked")).unwrap();
+}
+
+fn answer<'a>(args: &[&str], get: &impl Fn(&str) -> &'a str) {
+    let (read, connect) = (get("read"), get("connect"));
+    let home = env::var("HOME").unwrap();
+    let mut found: Vec<_> = fs::read_dir(&home)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    found.sort();
+    println!("home {}", found.join(" "));
+    if !get("plant").is_empty() {
+        plant(&home, get("plant"));
+    }
+    if let Some((name, content)) = get("refresh").split_once(':') {
+        fs::write(format!("{home}/new-login"), content).unwrap();
+        fs::rename(format!("{home}/new-login"), format!("{home}/{name}")).unwrap();
+    }
+    if let Some((name, target)) = get("relink").split_once(':') {
+        fs::remove_file(format!("{home}/{name}")).unwrap();
+        symlink(target, format!("{home}/{name}")).unwrap();
+    }
+    if !get("hang").is_empty() {
+        fs::write(format!("{home}/started"), "x").unwrap();
+        thread::sleep(Duration::from_secs(60));
+    }
+    if let Ok(code) = get("answer_exit").parse() {
+        exit(code);
+    }
     for arg in args {
         println!("arg {arg}");
     }
@@ -70,11 +113,6 @@ fn answer(args: &[&str], read: &str, connect: &str) {
     println!("cwd {}", env::current_dir().unwrap().display());
     println!("scratch files {}", fs::read_dir(".").unwrap().count());
     fs::write("left-behind", "x").unwrap();
-
-    let calls = format!("{}/calls", env::var("HOME").unwrap());
-    let previous = fs::read_to_string(&calls).unwrap_or_default();
-    fs::write(&calls, format!("{previous}x")).unwrap();
-    println!("previous calls {}", previous.len());
 
     if !read.is_empty() {
         println!("read {}", fs::read_to_string(read).unwrap_or("denied".into()));
