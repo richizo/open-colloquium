@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; manifest-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta name="description" content="Local-first coordinator for independent AI investigations and blind peer review.">
+  <title>Open Colloquium</title>
+  <link rel="icon" href="brand/favicon/favicon.svg" type="image/svg+xml">
+  <link rel="alternate icon" href="brand/favicon/favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" href="brand/favicon/apple-touch-icon.png">
+  <link rel="manifest" href="brand/site.webmanifest">
+  <meta name="theme-color" content="#203B35">
+  <style>
+    :root { color-scheme: light dark; --fg: #203B35; --bg: #F8F5EE; --muted: #4d625d; --line: #AA7946; --accent: #203B35; }
+    @media (prefers-color-scheme: dark) {
+      :root { --fg: #F8F5EE; --bg: #14241f; --muted: #bfc9c4; --line: #AA7946; --accent: #F8F5EE; }
+    }
+    body { margin: 0; background: var(--bg); color: var(--fg); font: 1.05rem/1.6 system-ui, sans-serif; }
+    main { max-width: 44rem; margin: 0 auto; padding: 3rem 1.25rem; }
+    h1 { margin: 0 0 1rem; }
+    h1 img { display: block; width: 100%; max-width: 26rem; height: auto; }
+    h2 { margin-top: 2.5rem; border-bottom: 1px solid var(--line); padding-bottom: .3rem; font-size: 1.3rem; }
+    a { color: var(--accent); }
+    .lead { color: var(--muted); font-size: 1.2rem; }
+    pre { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; padding: 1rem; font-size: .9rem; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>
+    <picture>
+      <source srcset="brand/logo/logo-horizontal-dark.svg" media="(prefers-color-scheme: dark)">
+      <img src="brand/logo/logo-horizontal-light.svg" alt="Open Colloquium" width="544" height="120">
+    </picture>
+  </h1>
+  <p class="lead">A local-first research coordinator for independent AI investigations, blind peer review, and evidence-driven decisions. The human stays the director.</p>
+  <p><a href="https://github.com/richizo/open-colloquium">Source on GitHub</a></p>
+
+  <h2>Protocol</h2>
+  <ol>
+    <li><strong>Independent investigation.</strong> Three agents answer the same question without seeing each other.</li>
+    <li><strong>Submission barrier.</strong> Nothing is shared until every first draft is in.</li>
+    <li><strong>Blind review.</strong> Each agent reviews the other two drafts under random aliases. Prompts and reports are passed by hand today.</li>
+    <li><strong>Synthesis.</strong> A packet gathers the anonymous drafts and reviews, with instructions to preserve dissent and open questions.</li>
+  </ol>
+
+  <h2>Status</h2>
+  <p>Early prototype. The Rust CLI handles project creation, write-once drafts, both barriers and packet generation. Agent execution, artifact exchange, revisions and Herdr automation are planned, not implemented.</p>
+  <p>Blind review is logical, not an operating-system boundary, and cannot stop a draft from identifying its own author.</p>
+
+  <h2>Try it</h2>
+  <pre><code>git clone https://github.com/richizo/open-colloquium
+cd open-colloquium
+cargo run -- init 'What should we investigate?'</code></pre>
+  <p>The <a href="https://github.com/richizo/open-colloquium#quick-start">quick start</a> walks through a full round.</p>
+
+  <h2>Fine print</h2>
+  <p>No open source license has been chosen yet. No affiliation with Herdr or any model provider is implied.</p>
+</main>
+</body>
+</html>
