@@ -1,6 +1,6 @@
 //! Provider interface and the deterministic fake used until real adapters exist.
 
-use crate::artifacts::MAX_ARTIFACT_BYTES;
+use crate::artifacts::{hex, MAX_ARTIFACT_BYTES};
 use sha2::{Digest, Sha256};
 use std::{
     sync::{
@@ -107,7 +107,7 @@ impl Provider for FakeProvider {
             }
             FakeBehavior::Succeed | FakeBehavior::FailTimes(_) => {}
         }
-        let digest = format!("{:x}", Sha256::digest(request.prompt.as_bytes()));
+        let digest = hex(&Sha256::digest(request.prompt.as_bytes()));
         Ok(format!(
             "Fake output, variant {}. Reference: {}",
             self.variant,

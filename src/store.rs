@@ -1,5 +1,6 @@
 //! Append-only, hash-chained event log in SQLite.
 
+use crate::artifacts::hex;
 use crate::protocol::Event;
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -41,7 +42,7 @@ impl Record {
             hasher.update((field.len() as u64).to_le_bytes());
             hasher.update(field.as_bytes());
         }
-        format!("{:x}", hasher.finalize())
+        hex(&hasher.finalize())
     }
 
     fn event(&self) -> Result<Event> {
