@@ -1,13 +1,18 @@
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use open_colloquium::{
-    adapters::{process::install_interrupt_handler, FakeBehavior, FakeProvider, Provider},
+    adapters::{
+        cli::{diagnose, private_home, Diagnosis, SPECS},
+        process::install_interrupt_handler,
+        sandbox, FakeBehavior, FakeProvider, Provider,
+    },
     artifacts::MAX_ARTIFACT_BYTES,
     coordinator::Coordinator,
     protocol::AGENTS,
 };
 use std::{
     collections::BTreeMap,
+    env,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -61,6 +66,8 @@ enum Command {
     Run {
         project: String,
     },
+    /// Report which agent CLIs can be used. No model is called.
+    Doctor,
     /// Stop a project for good.
     Cancel {
         project: String,
@@ -97,8 +104,50 @@ fn fake_providers() -> BTreeMap<String, Box<dyn Provider>> {
         .collect()
 }
 
+fn doctor() -> Result<()> {
+    match sandbox::supported() {
+        Ok(()) => println!("Sandbox: available"),
+        Err(error) => println!("Sandbox: unavailable: {error:#}"),
+    }
+    let path = env::var_os("PATH").unwrap_or_default();
+    for spec in &SPECS {
+        let home = private_home(spec.agent).context("HOME is not an absolute path")?;
+        print_diagnosis(&diagnose(spec, &path, &home));
+    }
+    Ok(())
+}
+
+fn print_diagnosis(diagnosis: &Diagnosis) {
+    let verified = diagnosis.verified_version;
+    let binary = diagnosis.binary.as_ref();
+    let binary = binary.map_or("not found".into(), |path| path.display().to_string());
+    let version = match &diagnosis.version {
+        Some(version) if diagnosis.is_verified_version() => format!("{version} (verified)"),
+        Some(version) => format!("{version} (not verified; the verified version is {verified})"),
+        None => format!("unknown (the verified version is {verified})"),
+    };
+    let login = match diagnosis.subscription_login {
+        true => "subscription",
+        false => "not confirmed",
+    };
+    let status = match &diagnosis.problem {
+        Some(problem) => problem.as_str(),
+        None if diagnosis.is_verified_version() => "ready",
+        None => "not usable by default: the version is not verified",
+    };
+    println!(
+        "\n{}\n  binary: {binary}\n  version: {version}\n  private home: {}\n  login: {login}\n  status: {status}",
+        diagnosis.agent,
+        diagnosis.home.display()
+    );
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Checked before the database is opened, which would create it.
+    if matches!(cli.command, Command::Doctor) {
+        return doctor();
+    }
     let c = Coordinator::open(&cli.db)?;
     match cli.command {
         Command::Init { question, fake } => println!("{}", c.init(&question, fake)?),
@@ -139,6 +188,7 @@ fn main() -> Result<()> {
                  submit the missing work by hand"
             );
         }
+        Command::Doctor => doctor()?,
         Command::Cancel { project } => c.cancel(&project)?,
         Command::Verify { project } => {
             c.verify(&project)?;

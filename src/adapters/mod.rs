@@ -1,5 +1,6 @@
-//! Provider interface, the deterministic fake and the confined process runner.
+//! Provider interface, the deterministic fake and the confined agent CLIs.
 
+pub mod cli;
 mod fake;
 pub mod process;
 pub mod proxy;
@@ -9,6 +10,7 @@ mod seccomp;
 
 pub use fake::{FakeBehavior, FakeProvider};
 
+use crate::protocol::{Phase, ProviderInfo};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -24,6 +26,7 @@ pub struct Capabilities {
 /// Everything a provider may see. It must hold only the current phase's inputs.
 pub struct Request {
     pub prompt: String,
+    pub phase: Phase,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +51,11 @@ impl CancelToken {
 
 pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
+
+    fn info(&self) -> ProviderInfo;
+
+    /// Fake projects take only fake providers, and real projects only real ones.
+    fn is_fake(&self) -> bool;
 
     /// Implementations must return once `timeout` elapses or `cancel` is set.
     fn run(

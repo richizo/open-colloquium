@@ -3,7 +3,7 @@
 
 use open_colloquium::{
     adapters::{
-        process::{execute, install_interrupt_handler, interrupted, Spawn},
+        process::{execute, inspect, install_interrupt_handler, interrupted, Spawn},
         sandbox::{supported, Sandbox},
         CancelToken, ProviderError,
     },
@@ -1310,6 +1310,17 @@ fn failure_reports_exit_code_only() {
     assert_eq!(run(&spawn), failed("exit code 3"));
     let spawn = stub("kill -TERM $$");
     assert_eq!(run(&spawn), failed("killed by signal 15"));
+}
+
+#[test]
+fn inspect_returns_both_streams_and_success() {
+    require_sandbox!();
+    let stub = stub("echo out; echo err >&2; head -c 200000 /dev/zero >&2; exit 1");
+    let finished = inspect(&stub, LONG, &CancelToken::default()).unwrap();
+    assert!(!finished.success);
+    assert_eq!(finished.stdout, "out\n");
+    assert!(finished.stderr.starts_with("err\n"));
+    assert!(finished.stderr.len() < 100_000);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Deterministic provider for fake projects and tests. No model is called.
 
 use super::{CancelToken, Capabilities, Provider, ProviderError, Request};
-use crate::artifacts::MAX_ARTIFACT_BYTES;
+use crate::{artifacts::MAX_ARTIFACT_BYTES, protocol::ProviderInfo};
 use sha2::{Digest, Sha256};
 use std::{
     sync::atomic::{AtomicU32, Ordering},
@@ -40,6 +40,17 @@ impl Provider for FakeProvider {
         }
     }
 
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            name: "fake".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+
+    fn is_fake(&self) -> bool {
+        true
+    }
+
     fn run(
         &self,
         request: &Request,
@@ -76,12 +87,14 @@ impl Provider for FakeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Phase;
     use std::thread;
 
     fn call(provider: &FakeProvider, prompt: &str, timeout: u64) -> Result<String, ProviderError> {
         provider.run(
             &Request {
                 prompt: prompt.into(),
+                phase: Phase::Draft,
             },
             Duration::from_millis(timeout),
             &CancelToken::default(),
@@ -126,7 +139,10 @@ mod tests {
         let token = CancelToken::default();
         let remote = token.clone();
         let canceller = thread::spawn(move || remote.cancel());
-        let request = Request { prompt: "p".into() };
+        let request = Request {
+            prompt: "p".into(),
+            phase: Phase::Draft,
+        };
         let result = provider.run(&request, Duration::from_secs(30), &token);
         canceller.join().unwrap();
         assert_eq!(result, Err(ProviderError::Cancelled));

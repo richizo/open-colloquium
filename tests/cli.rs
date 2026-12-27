@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod support;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -90,4 +93,54 @@ fn fake_run() {
     let fake = ok(&dir, &["init", "--fake", "What?"]).trim().to_owned();
     assert_eq!(ok(&dir, &["run", &fake]), "Jobs: 9 succeeded, 0 failed\n");
     ok(&dir, &["verify", &fake]);
+}
+
+#[cfg(target_os = "linux")]
+fn doctor(lab: &support::Lab, proxy: Option<&str>) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_open-colloquium"));
+    command
+        .current_dir(&lab.root)
+        .arg("doctor")
+        .env("PATH", lab.path())
+        .env("HOME", &lab.root)
+        .env("XDG_CONFIG_HOME", lab.root.join("config"));
+    if let Some(name) = proxy {
+        command.env(name, "http://proxy.invalid:3128");
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_lists_all_three() {
+    let lab = support::Lab::new();
+    lab.install("claude", &support::CLAUDE_OK);
+    lab.install("codex", &support::CODEX_OK);
+    let output = doctor(&lab, None);
+    for agent in ["claude", "codex", "antigravity"] {
+        assert!(output.contains(&format!("\n{agent}\n")), "{output}");
+    }
+    assert!(output.contains("disabled"));
+    assert!(!output.contains("owner@example.com"));
+    assert!(!lab.root.join(".council").exists());
+    if open_colloquium::adapters::sandbox::supported().is_ok() {
+        assert_eq!(output.matches("status: ready").count(), 2, "{output}");
+        assert!(output.contains("version: 2.1.358 (verified)"), "{output}");
+    } else {
+        assert!(!output.contains("ready"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_reports_an_upstream_proxy() {
+    let lab = support::Lab::new();
+    lab.install("claude", &support::CLAUDE_OK);
+    for name in support::PROXY_VARIABLES {
+        let output = doctor(&lab, Some(name));
+        assert!(output.contains(&format!("{name} is set")), "{output}");
+        assert!(!output.contains("ready") && !output.contains("proxy.invalid"));
+    }
 }

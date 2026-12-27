@@ -14,8 +14,17 @@ pub struct Spawn {
     pub sandbox: Sandbox,
 }
 
+/// What a finished process printed. It may name the owner's account: never show or record it.
+pub struct Finished {
+    /// It exited with code 0.
+    pub success: bool,
+    pub stdout: String,
+    /// Only the first 64 KiB.
+    pub stderr: String,
+}
+
 #[cfg(target_os = "linux")]
-pub use linux::{execute, install_interrupt_handler, interrupted};
+pub use linux::{execute, inspect, install_interrupt_handler, interrupted};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -36,6 +45,7 @@ mod linux {
 
     const POLL: Duration = Duration::from_millis(10);
     const DRAIN: Duration = Duration::from_secs(2);
+    const MAX_ERROR_BYTES: u64 = 64 * 1024;
     const ENVIRONMENT: [&str; 5] = ["HOME", "PATH", "USER", "LANG", "TERM"];
     const PROXY_VARIABLES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
 
@@ -108,6 +118,13 @@ mod linux {
         }
     }
 
+    struct Output {
+        status: ExitStatus,
+        stdout: Vec<u8>,
+        /// Delivers standard error once it closes.
+        stderr: mpsc::Receiver<Vec<u8>>,
+    }
+
     fn failed(category: &str) -> ProviderError {
         ProviderError::Failed(category.into())
     }
@@ -150,6 +167,39 @@ mod linux {
         timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<String, ProviderError> {
+        let Output { status, stdout, .. } = finish(spawn, timeout, cancel)?;
+        match (status.code(), status.signal()) {
+            (Some(0), _) => {}
+            (Some(code), _) => return Err(failed(&format!("exit code {code}"))),
+            (None, Some(signal)) => return Err(failed(&format!("killed by signal {signal}"))),
+            (None, None) => return Err(failed("unknown exit status")),
+        }
+        String::from_utf8(stdout).map_err(|_| failed("output is not UTF-8"))
+    }
+
+    /// Like `execute`, for status commands: a failure exit is a result, and standard error is kept.
+    pub fn inspect(
+        spawn: &Spawn,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Finished, ProviderError> {
+        let output = finish(spawn, timeout, cancel)?;
+        let stderr = output
+            .stderr
+            .recv_timeout(DRAIN)
+            .map_err(|_| failed("output was not closed"))?;
+        Ok(Finished {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        })
+    }
+
+    fn finish(
+        spawn: &Spawn,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Output, ProviderError> {
         let started = Instant::now();
         let stopped = || cancel.is_cancelled() || interrupted();
         if stopped() {
@@ -162,7 +212,7 @@ mod linux {
             leader,
             status: None,
         };
-        let output = start_pipes(&mut group.leader, spawn.stdin.clone());
+        let (output, errors) = start_pipes(&mut group.leader, spawn.stdin.clone());
 
         // A process that survived the group could hold the pipes open, so the threads serving
         // them are never joined.
@@ -198,13 +248,11 @@ mod linux {
                     .map_err(|_| failed("output was not closed"))?,
             )?,
         };
-        match (status.code(), status.signal()) {
-            (Some(0), _) => {}
-            (Some(code), _) => return Err(failed(&format!("exit code {code}"))),
-            (None, Some(signal)) => return Err(failed(&format!("killed by signal {signal}"))),
-            (None, None) => return Err(failed("unknown exit status")),
-        }
-        String::from_utf8(bytes).map_err(|_| failed("output is not UTF-8"))
+        Ok(Output {
+            status,
+            stdout: bytes,
+            stderr: errors,
+        })
     }
 
     fn checked(output: io::Result<Vec<u8>>) -> Result<Vec<u8>, ProviderError> {
@@ -216,15 +264,24 @@ mod linux {
     }
 
     /// Feeds the prompt and drains both outputs on separate threads. Standard output arrives on
-    /// the channel once it closes or exceeds the limit.
-    fn start_pipes(child: &mut Child, prompt: String) -> mpsc::Receiver<io::Result<Vec<u8>>> {
-        let (sender, receiver) = mpsc::channel();
+    /// the first channel once it closes or exceeds the limit, standard error on the second.
+    fn start_pipes(
+        child: &mut Child,
+        prompt: String,
+    ) -> (mpsc::Receiver<io::Result<Vec<u8>>>, mpsc::Receiver<Vec<u8>>) {
+        let (sender, output) = mpsc::channel();
+        let (error_sender, errors) = mpsc::channel();
         if let Some(mut stdin) = child.stdin.take() {
             // A child may exit without reading its prompt; its exit code tells whether it failed.
             thread::spawn(move || stdin.write_all(prompt.as_bytes()));
         }
         if let Some(mut stderr) = child.stderr.take() {
-            thread::spawn(move || io::copy(&mut stderr, &mut io::sink()));
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = (&mut stderr).take(MAX_ERROR_BYTES).read_to_end(&mut bytes);
+                let _ = io::copy(&mut stderr, &mut io::sink());
+                let _ = error_sender.send(bytes);
+            });
         }
         if let Some(stdout) = child.stdout.take() {
             thread::spawn(move || {
@@ -235,13 +292,19 @@ mod linux {
                 let _ = sender.send(result.map(|_| bytes));
             });
         }
-        receiver
+        (output, errors)
     }
 }
 
 /// Always fails: a child is never run without the sandbox.
 #[cfg(not(target_os = "linux"))]
 pub fn execute(_: &Spawn, _: Duration, _: &CancelToken) -> Result<String, ProviderError> {
+    Err(ProviderError::Failed("sandbox unavailable".into()))
+}
+
+/// Always fails, like `execute`.
+#[cfg(not(target_os = "linux"))]
+pub fn inspect(_: &Spawn, _: Duration, _: &CancelToken) -> Result<Finished, ProviderError> {
     Err(ProviderError::Failed("sandbox unavailable".into()))
 }
 

@@ -309,6 +309,7 @@ impl Coordinator {
             }
             let request = Request {
                 prompt: self.prompt(project, &state, &job)?,
+                phase: job.phase,
             };
             let start = Command::StartJob(job.clone(), None);
             if let Err(error) = self.apply(project, COORDINATOR, start) {
@@ -453,6 +454,7 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ProviderInfo;
     use crate::testutil::temp_dir;
     use anyhow::{Context, Result};
     use uuid::Uuid;
@@ -740,6 +742,14 @@ mod tests {
     struct Recording(Arc<Mutex<Vec<String>>>);
 
     impl Provider for Recording {
+        fn info(&self) -> ProviderInfo {
+            FakeProvider::new(0, FakeBehavior::Succeed).info()
+        }
+
+        fn is_fake(&self) -> bool {
+            true
+        }
+
         fn capabilities(&self) -> Capabilities {
             Capabilities {
                 max_output_bytes: 1024,
@@ -804,6 +814,14 @@ mod tests {
     struct SubmitsByHand(PathBuf, String);
 
     impl Provider for SubmitsByHand {
+        fn info(&self) -> ProviderInfo {
+            FakeProvider::new(0, FakeBehavior::Succeed).info()
+        }
+
+        fn is_fake(&self) -> bool {
+            true
+        }
+
         fn capabilities(&self) -> Capabilities {
             Capabilities {
                 max_output_bytes: 1024,
@@ -916,6 +934,14 @@ mod tests {
     struct DirtyProvider(u8);
 
     impl Provider for DirtyProvider {
+        fn info(&self) -> ProviderInfo {
+            FakeProvider::new(0, FakeBehavior::Succeed).info()
+        }
+
+        fn is_fake(&self) -> bool {
+            true
+        }
+
         fn capabilities(&self) -> Capabilities {
             Capabilities {
                 max_output_bytes: 1024,
