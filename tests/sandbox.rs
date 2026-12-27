@@ -283,8 +283,8 @@ fn artifact_cannot_be_located_from_its_body() {
     let artifacts = dir.join("artifacts").join(&project);
     let known = fs::read_dir(&artifacts).unwrap().next().unwrap().unwrap();
     let mut spawn = stub(&format!(
-        "cd '{}' || exit 7; ls 2>&- && exit 8; name=$(printf %s 'the draft' | sha256sum)
-         stat -c found \"${{name%% *}}\" 2>&-; stat -c known '{}'",
+        "cd '{}' || exit 7; ls && exit 8; name=$(printf %s 'the draft' | sha256sum)
+         stat -c found \"${{name%% *}}\"; stat -c known '{}'",
         artifacts.display(),
         known.path().display()
     ));
