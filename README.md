@@ -251,6 +251,15 @@ See [AGENTS.md](AGENTS.md) for implementation instructions.
 
 ## Contributing
 
-Do not commit runtime databases, credentials, or research materials. No open
-source license has been chosen yet. No affiliation with Herdr or any model
-provider is implied.
+Do not commit runtime databases, credentials, or research materials. No
+affiliation with Herdr or any model provider is implied.
+
+## License
+
+Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the
+[MIT license](LICENSE-MIT), at your option. Release archives also carry the
+licenses of the third-party code in the binary.
+
+Unless you state otherwise, any contribution that you intentionally submit for
+inclusion in this project, as defined in the Apache License 2.0, is dual
+licensed as above, without any additional terms or conditions.
