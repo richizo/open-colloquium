@@ -3,11 +3,47 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: [.github/workflows/release.yml, about.hbs, about.toml, Cargo.lock]
+    paths: [.github/workflows/release.yml, about.hbs, about.toml, Cargo.toml, Cargo.lock, README.md, LICENSE-*]
 permissions:
   contents: read
 jobs:
+  # The tests and the license tool run on their own runners, so that nothing they
+  # execute can alter the binary that is published.
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.98.0'
+      - run: cargo test --release --locked
+        env:
+          OC_REQUIRE_SANDBOX: '1'
+  notices:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.98.0'
+      - name: Collect the third-party licenses
+        run: |
+          mkdir notices
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" notices/
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          cargo fetch --locked
+          cargo about generate --offline --locked --fail about.hbs -o notices/THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notices
+          path: notices
+          if-no-files-found: error
   build:
+    needs: [test, notices]
     # The oldest hosted image, so the binary also runs on distributions with an older glibc.
     runs-on: ubuntu-22.04
     steps:
@@ -24,19 +60,18 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
           test "$GITHUB_REF_NAME" = "v$version"
-      # Tests run first so that nothing they execute can alter the packaged files.
-      - run: cargo test --release --locked
-        env:
-          OC_REQUIRE_SANDBOX: '1'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: notices
       - name: Build and package
         run: |
           cargo build --release --locked
           version=$(target/release/open-colloquium --version | cut -d' ' -f2)
           archive="open-colloquium-v$version-x86_64-linux.tar.gz"
           mkdir dist
-          cargo install cargo-about --version 0.9.3 --locked --features cli
-          cargo about generate --locked --fail about.hbs -o target/release/THIRD-PARTY-LICENSES.txt
-          tar -czf "dist/$archive" -C target/release open-colloquium THIRD-PARTY-LICENSES.txt \
+          tar -czf "dist/$archive" -C target/release open-colloquium \
+            -C "$PWD/notices" THIRD-PARTY-LICENSES.txt COPYRIGHT-library.html \
             -C "$PWD" README.md LICENSE-APACHE LICENSE-MIT
           (cd dist && sha256sum "$archive" > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
