@@ -241,16 +241,18 @@
   <section class="content quick" id="quick-start" aria-labelledby="start-title">
     <div>
       <h2 id="start-title">Start a conversation.</h2>
-      <p>Use a stable Rust toolchain and a private working directory. Real agents need Linux with Landlock ABI 4 and one login per CLI. You can also pass prompts and reports by hand.</p>
-      <div class="actions"><a class="button primary" href="https://github.com/richizo/open-colloquium#run-with-real-agents">Full quick start ↗</a></div>
+      <p>Download the Linux x86_64 binary and work in a private directory. Real agents need Linux with Landlock ABI 4 and one login per CLI. You can also pass prompts and reports by hand.</p>
+      <div class="actions"><a class="button primary" href="https://github.com/richizo/open-colloquium#install">Full quick start ↗</a><a class="button secondary" href="https://github.com/richizo/open-colloquium/releases/latest">Releases ↗</a></div>
     </div>
     <div class="terminal" aria-label="Terminal quick start">
       <div class="terminal-top"><span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span><b>Terminal</b></div>
-      <pre><code>git clone https://github.com/richizo/open-colloquium
-cd open-colloquium
-cargo test
-cargo run -- doctor
-cargo run -- init 'What should we investigate?'</code></pre>
+      <pre><code>V=v0.1.0
+F=open-colloquium-$V-x86_64-linux.tar.gz
+U=https://github.com/richizo/open-colloquium/releases/download/$V
+curl -fLO $U/$F -fLO $U/SHA256SUMS
+sha256sum -c SHA256SUMS &amp;&amp; tar -xzf $F open-colloquium &amp;&amp;
+  ./open-colloquium doctor
+./open-colloquium init 'What should we investigate?'</code></pre>
     </div>
   </section>
   <nav class="resources" aria-label="Project resources">
