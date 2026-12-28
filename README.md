@@ -83,13 +83,33 @@ Both barriers block progression until their required submissions arrive. Initial
 reports remain immutable. Blind review reduces attribution bias but does not
 prevent inference from writing style or self-identifying content.
 
+## Install
+
+Releases provide a binary for Linux on x86_64 with glibc 2.35 or later. There
+are no builds for Windows or macOS.
+
+```sh
+VERSION=v0.1.0
+ARCHIVE=open-colloquium-$VERSION-x86_64-linux.tar.gz
+URL=https://github.com/richizo/open-colloquium/releases/download/$VERSION
+curl -fLO "$URL/$ARCHIVE" -fLO "$URL/SHA256SUMS"
+sha256sum -c SHA256SUMS && tar -xzf "$ARCHIVE" open-colloquium &&
+  install -D -m 755 open-colloquium ~/.local/bin/open-colloquium
+```
+
+`~/.local/bin` must be on `PATH`. To check that the archive was built by this
+repository's workflow, run
+`gh attestation verify "$ARCHIVE" --repo richizo/open-colloquium`.
+
+To build from source instead, install stable Rust 1.89 or later, clone the
+repository and run `cargo install --path . --locked`.
+
 ## Run with real agents
 
 Requirements:
 
 - Linux on x86_64 or aarch64 (aarch64 is untested), with Landlock ABI 4 enabled
   in the kernel (Linux 6.7 or later). There is no unconfined fallback.
-- A stable Rust toolchain.
 - `claude` and `codex` on `PATH`, each with a subscription. API key logins are
   refused. `codex` must be installed as its complete package.
 - No `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` set. Upstream proxies are not
@@ -113,7 +133,7 @@ home that holds a SQLite database, unless a CLI that they started left it there.
 ### Check the setup
 
 ```sh
-cargo run -q -- doctor
+open-colloquium doctor
 ```
 
 It shows whether the sandbox is available and, for each CLI, its binary, version,
@@ -126,9 +146,9 @@ were not checked with other versions.
 ### Run
 
 ```sh
-PROJECT=$(cargo run -q -- init 'What should we investigate?')
-cargo run -q -- run "$PROJECT"                         # shows the number of calls and stops
-cargo run -q -- run "$PROJECT" --confirm-model-calls   # calls the models
+PROJECT=$(open-colloquium init 'What should we investigate?')
+open-colloquium run "$PROJECT"                         # shows the number of calls and stops
+open-colloquium run "$PROJECT" --confirm-model-calls   # calls the models
 ```
 
 The announced number is a ceiling: this run starts no more jobs than that. One
@@ -141,15 +161,15 @@ session, save its answer and continue:
 
 ```sh
 mkdir -p runs
-cargo run -q -- prompt "$PROJECT" > runs/question.md
-cargo run -q -- submit "$PROJECT" antigravity runs/answer.md
+open-colloquium prompt "$PROJECT" > runs/question.md
+open-colloquium submit "$PROJECT" antigravity runs/answer.md
 rm runs/answer.md   # its size would tell a reviewer the author
-cargo run -q -- run "$PROJECT" --confirm-model-calls   # Claude and Codex reviews
-cargo run -q -- review-packet "$PROJECT" antigravity > runs/packet.md
+open-colloquium run "$PROJECT" --confirm-model-calls   # Claude and Codex reviews
+open-colloquium review-packet "$PROJECT" antigravity > runs/packet.md
 # Once for each of the two aliases in the packet:
-cargo run -q -- review "$PROJECT" antigravity '<alias>' runs/answer.md
+open-colloquium review "$PROJECT" antigravity '<alias>' runs/answer.md
 rm runs/packet.md runs/answer.md   # before any other run
-cargo run -q -- synthesis-packet "$PROJECT" > runs/synthesis.md
+open-colloquium synthesis-packet "$PROJECT" > runs/synthesis.md
 ```
 
 **Do not show the output of `run` to a participating agent**, and do not start
@@ -172,27 +192,25 @@ not cover.
 
 ## Run by hand
 
-This needs no agent CLI setup. Install a stable Rust toolchain and work in a
-private directory:
+This needs no agent CLI setup. Work in a private directory:
 
 ```sh
-cargo test
 mkdir -p runs
-cargo run -- init 'What should we investigate?'
+open-colloquium init 'What should we investigate?'
 # Copy the returned UUID into PROJECT.
 PROJECT='<project UUID>'
-cargo run -- prompt "$PROJECT" > runs/question.md
+open-colloquium prompt "$PROJECT" > runs/question.md
 # Deliver runs/question.md independently to each agent and save its response.
 # Repeat for codex and antigravity, one at a time, with the same file name:
-cargo run -- submit "$PROJECT" claude runs/answer.md
+open-colloquium submit "$PROJECT" claude runs/answer.md
 rm runs/answer.md
 # Then for each reviewer. Import six reviews: each evaluates the other two aliases.
-cargo run -- review-packet "$PROJECT" claude > runs/packet.md
-cargo run -- review "$PROJECT" claude '<alias>' runs/answer.md
+open-colloquium review-packet "$PROJECT" claude > runs/packet.md
+open-colloquium review "$PROJECT" claude '<alias>' runs/answer.md
 rm runs/packet.md runs/answer.md
-cargo run -- status "$PROJECT"
+open-colloquium status "$PROJECT"
 # After all six reviews are submitted:
-cargo run -- synthesis-packet "$PROJECT" > runs/synthesis.md
+open-colloquium synthesis-packet "$PROJECT" > runs/synthesis.md
 ```
 
 Delete these files as shown, above all before `run`: agents can see the size of any
@@ -208,10 +226,10 @@ anonymity if the report content itself identifies its author.
 ## Other commands
 
 ```sh
-cargo run -- verify "$PROJECT"   # check the event chain and artifact hashes
-cargo run -- cancel "$PROJECT"   # stop a project for good
+open-colloquium verify "$PROJECT"   # check the event chain and artifact hashes
+open-colloquium cancel "$PROJECT"   # stop a project for good
 # Fill in drafts and reviews with generated text, without calling any model:
-cargo run -- run "$(cargo run -q -- init --fake 'Dry run')"
+open-colloquium run "$(open-colloquium init --fake 'Dry run')"
 ```
 
 ## Roadmap and technical design
