@@ -97,9 +97,17 @@ sha256sum -c SHA256SUMS && tar -xzf "$ARCHIVE" open-colloquium &&
   install -D -m 755 open-colloquium ~/.local/bin/open-colloquium
 ```
 
-`~/.local/bin` must be on `PATH`. To check that the archive was built by this
-repository's workflow, run
-`gh attestation verify "$ARCHIVE" --repo richizo/open-colloquium`.
+`~/.local/bin` must be on `PATH`.
+
+`SHA256SUMS` comes from the same release as the archive, so it only detects a
+damaged download. With the GitHub CLI you can also check that this repository's
+release workflow built the archive from that tag. Run this before installing:
+
+```sh
+gh attestation verify "$ARCHIVE" --repo richizo/open-colloquium \
+  --signer-workflow richizo/open-colloquium/.github/workflows/release.yml \
+  --source-ref "refs/tags/$VERSION"
+```
 
 To build from source instead, install stable Rust 1.89 or later, clone the
 repository and run `cargo install --path . --locked`.
@@ -144,6 +152,9 @@ other version unless you add `--allow-unverified-version`. The tool restrictions
 were not checked with other versions.
 
 ### Run
+
+Projects are stored in `.council/state.sqlite` under the current directory. Run
+every command from the same private directory, or pass `--db <PATH>`.
 
 ```sh
 PROJECT=$(open-colloquium init 'What should we investigate?')

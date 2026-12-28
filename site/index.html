@@ -250,8 +250,8 @@
 F=open-colloquium-$V-x86_64-linux.tar.gz
 U=https://github.com/richizo/open-colloquium/releases/download/$V
 curl -fLO $U/$F -fLO $U/SHA256SUMS
-sha256sum -c SHA256SUMS &amp;&amp; tar -xzf $F open-colloquium
-./open-colloquium doctor
+sha256sum -c SHA256SUMS &amp;&amp; tar -xzf $F open-colloquium &amp;&amp;
+  ./open-colloquium doctor
 ./open-colloquium init 'What should we investigate?'</code></pre>
     </div>
   </section>

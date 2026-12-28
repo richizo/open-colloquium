@@ -17,13 +17,17 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: '1.98.0'
       - name: Check the tag
         if: github.ref_type == 'tag'
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
           test "$GITHUB_REF_NAME" = "v$version"
+      # Tests run first so that nothing they execute can alter the packaged files.
+      - run: cargo test --release --locked
+        env:
+          OC_REQUIRE_SANDBOX: '1'
       - name: Build and package
         run: |
           cargo build --release --locked
@@ -32,9 +36,6 @@ jobs:
           mkdir dist
           tar -czf "dist/$archive" -C target/release open-colloquium -C "$PWD" README.md
           (cd dist && sha256sum "$archive" > SHA256SUMS)
-      - run: cargo test --release --locked
-        env:
-          OC_REQUIRE_SANDBOX: '1'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
