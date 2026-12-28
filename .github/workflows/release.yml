@@ -3,7 +3,7 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: [.github/workflows/release.yml]
+    paths: [.github/workflows/release.yml, about.hbs, about.toml, Cargo.lock]
 permissions:
   contents: read
 jobs:
@@ -34,7 +34,10 @@ jobs:
           version=$(target/release/open-colloquium --version | cut -d' ' -f2)
           archive="open-colloquium-v$version-x86_64-linux.tar.gz"
           mkdir dist
-          tar -czf "dist/$archive" -C target/release open-colloquium -C "$PWD" README.md
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          cargo about generate --locked --fail about.hbs -o target/release/THIRD-PARTY-LICENSES.txt
+          tar -czf "dist/$archive" -C target/release open-colloquium THIRD-PARTY-LICENSES.txt \
+            -C "$PWD" README.md LICENSE-APACHE LICENSE-MIT
           (cd dist && sha256sum "$archive" > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
