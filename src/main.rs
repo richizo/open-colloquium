@@ -4,10 +4,12 @@ use open_colloquium::{
     adapters::{
         cli::{diagnose, private_home, provider, shell_quote, CliSpec, Diagnosis, SPECS},
         process::{install_interrupt_handler, interrupted},
-        sandbox, FakeBehavior, FakeProvider, Provider,
+        sandbox, CancelToken, FakeBehavior, FakeProvider, Provider,
     },
     artifacts::MAX_ARTIFACT_BYTES,
-    coordinator::{check_location, phase_name, sanitize, Coordinator, RunOptions, RunReport},
+    coordinator::{
+        check_location, phase_name, sanitize, Coordinator, RunEvent, RunOptions, RunReport,
+    },
     protocol::{AGENTS, MAX_ATTEMPTS},
 };
 use std::{
@@ -194,7 +196,12 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
             timeout: Duration::from_secs(flags.timeout.unwrap_or(timeout)),
             attempts_per_run,
             max_calls,
-            on_start: |agent, phase| say!("Started: {agent} {}", phase_name(phase)),
+            on_event: &|event| {
+                if let RunEvent::Started { agent, phase } = event {
+                    say!("Started: {agent} {}", phase_name(phase));
+                }
+            },
+            cancel: CancelToken::default(),
         };
         c.run(&lock, &providers, options)?
     } else {

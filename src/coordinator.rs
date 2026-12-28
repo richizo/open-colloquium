@@ -27,15 +27,31 @@ const MAX_REFUSED_SHOWN: usize = 5;
 /// The longest host name, brackets or a dot, and a port.
 const MAX_HOST_CHARS: usize = 262;
 
-pub struct RunOptions {
+pub enum RunEvent<'a> {
+    Started {
+        agent: &'a str,
+        phase: Phase,
+    },
+    /// Follows each `Started`, unless `run` returns an error.
+    Finished {
+        agent: &'a str,
+        phase: Phase,
+        /// In one clean line. None if the output was recorded.
+        failure: Option<String>,
+    },
+}
+
+pub struct RunOptions<'a> {
     /// Limit for each job.
     pub timeout: Duration,
     /// Attempts per job in this run. `MAX_ATTEMPTS` also limits them over all runs.
     pub attempts_per_run: u32,
     /// No job starts beyond this number, even if the owner's own submissions open more jobs.
     pub max_calls: Option<usize>,
-    /// Told the agent and phase of each job that starts.
-    pub on_start: fn(&str, Phase),
+    /// Told when each job starts and ends.
+    pub on_event: &'a dyn Fn(RunEvent),
+    /// Stops the run like a signal does. The project stays usable.
+    pub cancel: CancelToken,
 }
 
 #[derive(Debug, Default)]
@@ -563,7 +579,8 @@ impl Coordinator {
         for _ in 0..options.attempts_per_run {
             let state = self.state(project)?;
             let limited = options.max_calls.is_some_and(|max| *calls >= max);
-            let stopped = state.cancelled || interrupted() || limited;
+            let stopped =
+                state.cancelled || interrupted() || options.cancel.is_cancelled() || limited;
             if stopped || state.filled(&job) || attempts(&state, &job) >= MAX_ATTEMPTS {
                 return Ok(());
             }
@@ -581,8 +598,11 @@ impl Coordinator {
                 return Err(error);
             }
             *calls += 1;
-            (options.on_start)(&job.agent, job.phase);
-            let (outcome, egress) = self.call(project, provider, &request, options.timeout)?;
+            (options.on_event)(RunEvent::Started {
+                agent: &job.agent,
+                phase: job.phase,
+            });
+            let (outcome, egress) = self.call(project, provider, &request, options)?;
             let egress = egress.map(clean_egress);
             let refused = egress.as_ref().and_then(|e| refused_line(&job, e));
             report.refused.extend(refused);
@@ -598,20 +618,35 @@ impl Coordinator {
                     .map(|error| failure(&format!("{error:#}"))),
                 Err(ProviderError::Timeout) => Some(FailureReason::Timeout),
                 Err(ProviderError::Failed(message)) => Some(failure(&message)),
-                Err(ProviderError::Cancelled) if interrupted() => Some(FailureReason::Interrupted),
+                Err(ProviderError::Cancelled) if interrupted() || options.cancel.is_cancelled() => {
+                    Some(FailureReason::Interrupted)
+                }
                 Err(ProviderError::Cancelled) => Some(failure("cancelled")),
             };
-            match failure {
-                None => report.succeeded += 1,
+            let failure = match failure {
+                None => {
+                    report.succeeded += 1;
+                    None
+                }
                 Some(reason) => {
-                    let phase = phase_name(job.phase);
-                    let line = format!("{} {phase}: {}", job.agent, category(&reason));
-                    if !self.end_job(project, &job, reason, egress)? {
+                    let text = category(&reason);
+                    if self.end_job(project, &job, reason, egress)? {
+                        Some("cancelled".into())
+                    } else {
+                        let phase = phase_name(job.phase);
                         report.failed += 1;
-                        report.failures.push(line);
+                        report
+                            .failures
+                            .push(format!("{} {phase}: {text}", job.agent));
+                        Some(text)
                     }
                 }
-            }
+            };
+            (options.on_event)(RunEvent::Finished {
+                agent: &job.agent,
+                phase: job.phase,
+                failure,
+            });
         }
         Ok(())
     }
@@ -637,20 +672,25 @@ impl Coordinator {
         ))
     }
 
-    /// Calls the provider while watching the log and signals, so that `cancel` and Ctrl-C can stop it.
+    /// Calls the provider while watching the log, signals and the run's token, so that `cancel`,
+    /// Ctrl-C and the caller can stop it.
     fn call(
         &self,
         project: &str,
         provider: &dyn Provider,
         request: &Request,
-        timeout: Duration,
+        options: &RunOptions,
     ) -> Result<(Result<String, ProviderError>, Option<Egress>)> {
         let token = CancelToken::default();
+        // `options` cannot go to the worker: its callback need not be `Sync`.
+        let timeout = options.timeout;
         thread::scope(|scope| {
             let worker = scope.spawn(|| provider.run_recorded(request, timeout, &token));
             while !worker.is_finished() {
                 match self.state(project) {
-                    Ok(state) if !state.cancelled && !interrupted() => {}
+                    Ok(state)
+                        if !state.cancelled && !interrupted() && !options.cancel.is_cancelled() => {
+                    }
                     Ok(_) => token.cancel(),
                     Err(error) => {
                         token.cancel();
@@ -1069,6 +1109,7 @@ mod tests {
     };
     use crate::protocol::FailureReason;
     use sha2::{Digest, Sha256};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1099,13 +1140,131 @@ mod tests {
         c.run(&c.lock_run(project)?, providers, options)
     }
 
-    fn options(milliseconds: u64, attempts_per_run: u32) -> RunOptions {
+    fn options(milliseconds: u64, attempts_per_run: u32) -> RunOptions<'static> {
         RunOptions {
             timeout: Duration::from_millis(milliseconds),
             attempts_per_run,
             max_calls: None,
-            on_start: |_, _| {},
+            on_event: &|_| {},
+            cancel: CancelToken::default(),
         }
+    }
+
+    #[derive(Debug)]
+    struct Seen {
+        started: bool,
+        agent: String,
+        phase: Phase,
+        failure: Option<String>,
+    }
+
+    /// Runs the project, calls `react` on each event and returns the events.
+    fn observe(
+        c: &Coordinator,
+        project: &str,
+        providers: &Providers,
+        options: RunOptions,
+        react: impl Fn(&RunEvent),
+    ) -> Vec<Seen> {
+        let seen = RefCell::new(Vec::new());
+        let record = |event: RunEvent| {
+            react(&event);
+            let (started, agent, phase, failure) = match event {
+                RunEvent::Started { agent, phase } => (true, agent, phase, None),
+                RunEvent::Finished {
+                    agent,
+                    phase,
+                    failure,
+                } => (false, agent, phase, failure),
+            };
+            let agent = agent.to_owned();
+            seen.borrow_mut().push(Seen {
+                started,
+                agent,
+                phase,
+                failure,
+            });
+        };
+        let options = RunOptions {
+            on_event: &record,
+            ..options
+        };
+        try_run(c, project, providers, options).unwrap();
+        seen.into_inner()
+    }
+
+    fn assert_paired(events: &[Seen]) {
+        assert_eq!(events.len() % 2, 0, "{events:?}");
+        for pair in events.chunks(2) {
+            assert!(pair[0].started && !pair[1].started, "{events:?}");
+            assert_eq!(
+                (&pair[0].agent, pair[0].phase),
+                (&pair[1].agent, pair[1].phase)
+            );
+        }
+    }
+
+    #[test]
+    fn run_reports_start_and_end_of_each_job() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let providers = fakes(|| FakeBehavior::Succeed);
+        let events = observe(&c, &p, &providers, options(1000, 1), |_| {});
+        assert_eq!(events.len(), 18);
+        assert_paired(&events);
+        assert!(events.iter().all(|event| event.failure.is_none()));
+    }
+
+    #[test]
+    fn run_reports_failures() {
+        let (c, _) = coordinator();
+        let p = drafted(&c);
+        let providers = scripted(&["claude"], broken);
+        let events = observe(&c, &p, &providers, options(1000, 1), |_| {});
+        assert_eq!(events.len(), 4);
+        assert_paired(&events);
+        for end in events.iter().filter(|event| !event.started) {
+            assert_eq!(end.failure.as_deref(), Some("exit code 1"));
+        }
+        let shown = format!("{events:?}");
+        for (_, alias) in aliases(&c, &p) {
+            assert!(!shown.contains(&alias[..8]), "{shown}");
+        }
+    }
+
+    #[test]
+    fn run_reports_the_end_of_a_job_in_a_cancelled_project() {
+        let (c, db) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let providers = fakes(|| FakeBehavior::Hang);
+        let events = observe(&c, &p, &providers, options(30_000, 1), |event| {
+            if matches!(event, RunEvent::Started { .. }) {
+                Coordinator::open(&db).unwrap().cancel(&p).unwrap();
+            }
+        });
+        assert_eq!(events.len(), 2);
+        assert_paired(&events);
+        assert_eq!(events[1].failure.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn cancel_handle_stops_the_run() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let providers = fakes(|| FakeBehavior::Hang);
+        let options = options(30_000, MAX_ATTEMPTS);
+        let cancel = options.cancel.clone();
+        let events = observe(&c, &p, &providers, options, |event| {
+            if matches!(event, RunEvent::Started { .. }) {
+                cancel.cancel();
+            }
+        });
+        assert_eq!(events.len(), 2);
+        assert_paired(&events);
+        assert_eq!(events[1].failure.as_deref(), Some("interrupted"));
+        assert_eq!(failures(&c, &p), [FailureReason::Interrupted]);
+        assert_eq!(started(&c, &p).len(), 1);
+        assert!(!c.state(&p).unwrap().cancelled);
     }
 
     fn failures(c: &Coordinator, project: &str) -> Vec<FailureReason> {
