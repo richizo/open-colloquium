@@ -152,6 +152,8 @@
     }
     @media(max-width:370px) { .status-grid,.steps { grid-template-columns:1fr; } .step:not(:first-child) { border-left:0; border-top:1px solid var(--line); padding-left:0; } .council{padding:23px;} }
     @media(prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } }
+    .demo h2 { font: 400 clamp(2.2rem,4vw,3.45rem)/1.08 var(--serif); letter-spacing: -.04em; }
+    .demo img { display: block; width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--line); margin: 1.5rem 0 .75rem; }
   </style>
 </head>
 <body>
@@ -203,6 +205,15 @@
       <div class="synthesis"><b>Synthesis packet</b><span>Evidence · Dissent · Next steps</span></div>
       <p class="council-note">Protocol illustration; model identities are omitted from review packets.</p>
     </div>
+  </section>
+
+  <section class="content demo" id="demo" aria-labelledby="demo-title">
+    <h2 id="demo-title">One question, start to finish.</h2>
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="demo-still.png">
+      <img src="demo.gif" width="1280" height="720" loading="lazy" alt="Simulated demo of the terminal interface: a question is asked, Claude Code and Codex draft and review, Antigravity's work is pasted in by hand, and a synthesis packet is ready.">
+    </picture>
+    <p>Simulated demo: no models were called.</p>
   </section>
 
   <div class="principles" aria-label="Research principles">
