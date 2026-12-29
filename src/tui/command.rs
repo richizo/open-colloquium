@@ -103,6 +103,12 @@ fn agent(command: &str, name: &str) -> Result<String, String> {
     }
 }
 
+/// The commands whose name starts with what is typed.
+pub fn matching(line: &str) -> impl Iterator<Item = &'static str> + '_ {
+    let names = COMMANDS.iter().map(|&(name, _)| name);
+    names.filter(move |name| name.starts_with(line))
+}
+
 /// The input line after Tab, if Tab adds something.
 pub fn complete(line: &str) -> Option<String> {
     if !line.starts_with('/') {
