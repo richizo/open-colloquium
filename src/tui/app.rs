@@ -220,6 +220,8 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
             open,
             skipped,
         } => return planned(app, calls, open, &skipped),
+        // One that arrives after the end of its run would mark a job as running for good.
+        Msg::Started { .. } if app.idle() => {}
         Msg::Started { agent, phase } => {
             app.log(format!("Started: {agent} {}", phase_name(phase)));
             app.running = Some((agent, phase));
@@ -240,6 +242,11 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
         }
         Msg::RunEnded { lines } => return run_ended(app, lines),
         Msg::Refreshed(status) => {
+            // Only another project proves that the broken one is no longer shown.
+            let other = |old: &Status| (&old.question, old.fake) != (&status.question, status.fake);
+            if app.status.as_ref().is_some_and(other) {
+                app.broken_run = false;
+            }
             app.status = Some(status);
             app.mask_broken_run();
         }
@@ -265,7 +272,20 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     let interrupt = control && key.code == KeyCode::Char('c');
     let yes = !modified && key.code == KeyCode::Char('y');
 
-    if matches!(app.state, RunState::Confirming { .. }) {
+    let confirming = matches!(app.state, RunState::Confirming { .. });
+    if confirming || app.question.is_some() {
+        if key.kind != KeyEventKind::Press {
+            return Vec::new();
+        }
+        // A command typed over the question must keep its `/`, or it becomes a research question.
+        match key.code {
+            KeyCode::Char(c) if !modified && !matches!(c, 'y' | 'Y' | 'n' | 'N') => {
+                app.input.push(c);
+            }
+            _ => {}
+        }
+    }
+    if confirming {
         app.state = if yes {
             RunState::Running
         } else {
@@ -361,7 +381,6 @@ fn pick(app: &mut App) -> Vec<Effect> {
     } else {
         let id = project.id.clone();
         app.picker = None;
-        app.broken_run = false;
         return vec![Effect::Open(id)];
     }
     Vec::new()
@@ -387,14 +406,10 @@ fn command(app: &mut App, input: Input) -> Vec<Effect> {
         Input::Question(question) | Input::New(question) => return create(app, question, false),
         Input::Fake(question) => return create(app, question, true),
         Input::Projects => return vec![Effect::ListProjects],
-        Input::Open(id) => {
-            app.broken_run = false;
-            return vec![Effect::Open(id)];
-        }
+        Input::Open(id) => return vec![Effect::Open(id)],
         Input::Run => {
             if app.has_project() {
                 app.state = RunState::Checking;
-                app.broken_run = false;
                 return vec![Effect::StartRun];
             }
         }
@@ -443,7 +458,6 @@ fn command(app: &mut App, input: Input) -> Vec<Effect> {
 
 fn create(app: &mut App, question: String, fake: bool) -> Vec<Effect> {
     app.state = RunState::Checking;
-    app.broken_run = false;
     vec![Effect::Create { question, fake }, Effect::StartRun]
 }
 
@@ -457,15 +471,22 @@ fn planned(app: &mut App, calls: usize, open: usize, skipped: &[String]) -> Vec<
     if app.state != RunState::Checking {
         return vec![Effect::Confirm(false)];
     }
+    // The worker holds the run lock, under which jobs left as running are repaired.
+    app.broken_run = false;
     // A `y` meant for the stop question must not confirm calls instead.
-    if let Some(Question::Stop { quit }) = app.question.take() {
-        app.quit_after_run |= quit;
+    if let Some(Question::Stop { .. }) = app.question.take() {
         app.state = RunState::Stopping;
         app.log("The run was not started: you were stopping it");
         return vec![Effect::Confirm(false)];
     }
     for reason in skipped {
         app.log(format!("Not used: {reason}"));
+    }
+    // The next key of a line being typed could be a `y`.
+    if calls > 0 && !app.input.is_empty() {
+        app.state = RunState::Stopping;
+        app.log("The run was not started: you were typing. Enter /run again");
+        return vec![Effect::Confirm(false)];
     }
     let most = match calls {
         0 => "no".into(),
@@ -487,8 +508,10 @@ fn run_ended(app: &mut App, lines: Vec<String>) -> Vec<Effect> {
     for line in lines {
         app.log(line);
     }
-    if matches!(app.question, Some(Question::Stop { .. })) {
+    if let Some(Question::Stop { quit }) = app.question {
         app.question = None;
+        app.quit_after_run |= quit;
+        app.log("The run ended before it was stopped");
     }
     app.state = RunState::Idle;
     app.mask_broken_run();
@@ -847,7 +870,8 @@ mod tests {
 
     #[test]
     fn a_plan_arriving_during_a_stop_question_is_refused() {
-        for (line, end) in [("/stop", Effect::Refresh), ("/quit", Effect::Quit)] {
+        // An unanswered /quit does not quit.
+        for line in ["/stop", "/quit"] {
             let mut app = open();
             enter(&mut app, "/run");
             enter(&mut app, line);
@@ -855,8 +879,79 @@ mod tests {
             assert_eq!(planned(&mut app, 4), [Effect::Confirm(false)]);
             assert_eq!((app.question, app.state), (None, RunState::Stopping));
             assert_eq!(press(&mut app, KeyCode::Char('y')), []);
-            assert_eq!(ended(&mut app), [end]);
+            assert_eq!(ended(&mut app), [Effect::Refresh], "{line}");
         }
+    }
+
+    #[test]
+    fn a_command_typed_over_a_question_is_kept() {
+        let mut app = open();
+        enter(&mut app, "/cancel");
+        assert_eq!(enter(&mut app, "/run"), [Effect::StartRun]);
+
+        let mut app = confirming();
+        assert_eq!(
+            press(&mut app, KeyCode::Char('/')),
+            [Effect::Confirm(false)]
+        );
+        for c in "quit".chars() {
+            assert_eq!(press(&mut app, KeyCode::Char(c)), []);
+        }
+        ended(&mut app);
+        assert_eq!(press(&mut app, KeyCode::Enter), [Effect::Quit]);
+
+        let mut app = running();
+        enter(&mut app, "/stop");
+        assert_eq!(enter(&mut app, "/status"), [Effect::Refresh]);
+
+        for answer in ['y', 'Y', 'n', 'N'] {
+            let mut app = confirming();
+            press(&mut app, KeyCode::Char(answer));
+            assert_eq!(app.input, "", "{answer}");
+        }
+        let mut app = confirming();
+        ctrl_c(&mut app);
+        assert_eq!(app.input, "");
+    }
+
+    #[test]
+    fn a_plan_arriving_while_the_owner_types_is_refused() {
+        let mut app = open();
+        enter(&mut app, "/run");
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(planned(&mut app, 4), [Effect::Confirm(false)]);
+        assert_eq!(app.state, RunState::Stopping);
+        assert!(logged(&app, "/run again"));
+        assert_eq!(press(&mut app, KeyCode::Char('y')), []);
+        assert_eq!(app.input, "why");
+
+        // Without calls there is nothing to confirm by accident.
+        let mut app = open();
+        enter(&mut app, "/run");
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(planned(&mut app, 0), [Effect::Confirm(true)]);
+    }
+
+    #[test]
+    fn only_a_key_press_answers_a_question() {
+        let mut key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        key.kind = KeyEventKind::Repeat;
+        let mut app = confirming();
+        assert_eq!(update(&mut app, Msg::Key(key)), []);
+        assert_eq!(app.state, RunState::Confirming { calls: 4 });
+        let mut app = open();
+        enter(&mut app, "/cancel");
+        assert_eq!(update(&mut app, Msg::Key(key)), []);
+        assert_eq!(app.question, Some(Question::CancelProject));
+    }
+
+    #[test]
+    fn a_late_start_is_ignored() {
+        let mut app = open();
+        assert_eq!(started(&mut app), []);
+        assert_eq!(app.running, None);
+        assert!(!logged(&app, "Started"));
     }
 
     #[test]
@@ -870,12 +965,15 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_a_run_drops_the_stop_question() {
-        let mut app = running();
-        enter(&mut app, "/quit");
-        assert_eq!(ended(&mut app), [Effect::Refresh]);
-        assert_eq!((app.question, app.state), (None, RunState::Idle));
-        assert!(logged(&app, "Jobs: 1 succeeded"));
+    fn the_end_of_a_run_answers_the_stop_question() {
+        for (line, end) in [("/stop", Effect::Refresh), ("/quit", Effect::Quit)] {
+            let mut app = running();
+            enter(&mut app, line);
+            assert_eq!(ended(&mut app), [end], "{line}");
+            assert_eq!((app.question, app.state), (None, RunState::Idle));
+            assert!(logged(&app, "ended before it was stopped"));
+            assert!(logged(&app, "Jobs: 1 succeeded"));
+        }
     }
 
     #[test]
@@ -911,10 +1009,34 @@ mod tests {
         // The log of a broken run still says that the job runs.
         update(&mut app, Msg::Refreshed(status(Slot::Running)));
         assert!(!marked(&app));
-        // Another process may run a project that is opened later.
+        // Neither a failed open nor a failed create shows another project.
         enter(&mut app, "/open x");
         update(&mut app, Msg::Refreshed(status(Slot::Running)));
+        assert!(!marked(&app));
+        enter(&mut app, "Why?");
+        ended(&mut app);
+        update(&mut app, Msg::Refreshed(status(Slot::Running)));
+        assert!(!marked(&app));
+        // Another process may run a project that is opened later.
+        let mut other = status(Slot::Running);
+        other.question = "Other".into();
+        enter(&mut app, "/open y");
+        update(&mut app, Msg::Refreshed(other));
         assert!(marked(&app));
+    }
+
+    #[test]
+    fn a_locked_run_shows_running_jobs_again() {
+        let mut app = running();
+        started(&mut app);
+        ended(&mut app);
+        enter(&mut app, "/run");
+        update(&mut app, Msg::Refreshed(status(Slot::Running)));
+        let draft = |app: &App| app.status.as_ref().unwrap().agents[0].draft;
+        assert_eq!(draft(&app), Slot::Failed);
+        planned(&mut app, 0);
+        update(&mut app, Msg::Refreshed(status(Slot::Running)));
+        assert_eq!(draft(&app), Slot::Running);
     }
 
     #[test]
