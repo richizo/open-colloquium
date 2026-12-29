@@ -6,3 +6,4 @@ pub mod session;
 pub mod store;
 #[cfg(test)]
 mod testutil;
+pub mod tui;
