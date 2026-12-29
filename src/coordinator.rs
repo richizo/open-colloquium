@@ -16,7 +16,7 @@ use std::path::{absolute, Component, Path, PathBuf};
 use std::{fmt, fs::File, thread, time::Duration};
 use uuid::Uuid;
 
-/// Actor recorded for actions taken by the human through the CLI.
+/// Actor recorded for actions taken by the human, through the CLI or the terminal interface.
 const DIRECTOR: &str = "director";
 /// Actor recorded for actions taken by `run`.
 const COORDINATOR: &str = "coordinator";
@@ -121,14 +121,18 @@ impl Frame {
     }
 }
 
-/// Strips terminal escapes and bidi overrides, which would let participant text
-/// rewrite what the reader of a packet or terminal sees.
+/// Strips terminal escapes, bidi controls and tag characters, which would let participant
+/// text rewrite, or hide text from, what the reader of a packet or terminal sees.
 pub fn sanitize(body: &str) -> String {
     body.chars()
         .filter(|&c| {
             matches!(c, '\n' | '\t')
                 || !(c.is_control()
-                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                    || matches!(
+                        c,
+                        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                    )
+                    || matches!(c, '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}'))
         })
         .collect()
 }
@@ -2178,6 +2182,22 @@ mod tests {
                 .collect();
             assert!(shown.is_sorted());
         }
+    }
+
+    #[test]
+    fn invisible_direction_marks_and_tags_are_removed() {
+        for bad in [
+            '\u{200e}',
+            '\u{200f}',
+            '\u{61c}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+        ] {
+            assert_eq!(sanitize(&format!("a{bad}b")), "ab", "{bad:?}");
+        }
+        let kept = "a\u{200d}\u{61b}\u{e0080}\u{645}";
+        assert_eq!(sanitize(kept), kept);
     }
 
     const DIRTY: &str = "a\x1b]0;t\x07b\n\tc\u{202e}";
