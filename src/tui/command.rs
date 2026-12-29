@@ -46,11 +46,17 @@ const COMMANDS: [(&str, bool); 17] = [
     ("/quit", false),
 ];
 
-/// Only text without a leading `/` is a question, so a mistyped command never becomes one.
+/// Only text without a leading `/` is a question, so a mistyped command never becomes one. Nor
+/// does an answer to a yes-or-no question that is not open.
 pub fn parse(line: &str) -> Result<Input, String> {
     let line = line.trim();
     if line.is_empty() {
         return Err("Type a question or a command; /help lists them".into());
+    }
+    if ["y", "yes", "n", "no"].contains(&line.to_lowercase().as_str()) {
+        return Err(format!(
+            "Nothing is asked now; /new {line} makes it a research question"
+        ));
     }
     if !line.starts_with('/') {
         return Ok(Input::Question(line.to_owned()));

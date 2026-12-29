@@ -7,7 +7,7 @@ use crate::{
     tui::{
         command::{complete, parse, Input},
         document::{Pager, Position, Text},
-        view::layout,
+        view::{layout, quoted},
     },
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -69,6 +69,17 @@ pub struct PasteArea {
     pub agent: String,
     pub alias: Option<String>,
     pub text: Text,
+}
+
+/// How a letter answered a yes-or-no question. The rest of a typed word follows it, and must not
+/// become a research question or join one.
+#[derive(Clone, Copy, Debug)]
+enum Answered {
+    /// Letters are dropped until Enter, Esc or `/`.
+    No,
+    /// The input line had this many bytes. What follows may be a new question, so it is kept, but
+    /// a single word is not sent.
+    Yes(usize),
 }
 
 /// A run that waits until the saved files are gone.
@@ -227,6 +238,7 @@ pub struct App {
     pub notice: Option<String>,
     /// The agents that the last run of a real project had no provider for.
     pub manual: Vec<String>,
+    answered: Option<Answered>,
     quit_after_run: bool,
     /// A file was saved and may still exist.
     saved: bool,
@@ -240,6 +252,7 @@ pub struct App {
 
 /// The page while the size is unknown.
 const PAGE: usize = 10;
+const LINE_BREAKS: [char; 7] = ['\n', '\r', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}'];
 /// The smallest window in which the short form of every question fits, so that `y` may answer it.
 const MIN_WIDTH: u16 = 20;
 const MIN_HEIGHT: u16 = 2;
@@ -259,7 +272,12 @@ impl App {
     /// The open yes-or-no question.
     pub fn prompt(&self) -> Option<String> {
         if let RunState::Confirming { calls } = self.state {
-            return Some(format!("Run with up to {calls} model calls? [y/N]"));
+            let project = self.status.as_ref().map_or_else(String::new, |status| {
+                format!(" for {}", quoted(&status.question))
+            });
+            return Some(format!(
+                "Run with up to {calls} model calls{project}? [y/N]"
+            ));
         }
         Some(match self.question? {
             Question::CancelProject => "Cancel this project for good? [y/N]".into(),
@@ -293,6 +311,11 @@ impl App {
                 format!("{what}{quit}? [y/N]")
             }
         })
+    }
+
+    /// Whether letters are dropped because they may belong to a refusal such as "no".
+    pub fn ignores_letters(&self) -> bool {
+        matches!(self.answered, Some(Answered::No))
     }
 
     fn readable(&self) -> bool {
@@ -337,6 +360,17 @@ impl App {
 
     fn idle(&self) -> bool {
         self.state == RunState::Idle
+    }
+
+    /// Starts a command on an input line of its own, or it would join what is there.
+    fn start_command(&mut self) {
+        self.answered = None;
+        // It would take the letters that follow as its own keys.
+        self.overlay = None;
+        let line = std::mem::replace(&mut self.input, "/".into());
+        if !line.is_empty() {
+            self.log(format!("Not entered: {line}"));
+        }
     }
 
     fn can_add_work(&mut self) -> bool {
@@ -509,13 +543,14 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             app.log("The window is too small to confirm; enlarge it");
             return Vec::new();
         }
-        // A command typed over the question must keep its `/`, or it becomes a research question.
+        app.answered = None;
         match key.code {
-            KeyCode::Char(c) if !modified && !matches!(c, 'y' | 'Y' | 'n' | 'N') => {
-                app.input.push(c);
-                // It would take the letters that follow as its own keys.
+            KeyCode::Char('/') if !modified => app.start_command(),
+            KeyCode::Char('y') if !modified => {
+                app.answered = Some(Answered::Yes(app.input.len()));
                 app.overlay = None;
             }
+            KeyCode::Char(_) if !modified => app.answered = Some(Answered::No),
             _ => {}
         }
     }
@@ -558,6 +593,21 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         }
         return Vec::new();
     }
+    if app.ignores_letters() {
+        match key.code {
+            KeyCode::Char('/') if !modified => app.start_command(),
+            KeyCode::Char(_) if !modified => {}
+            KeyCode::Enter | KeyCode::Esc => app.answered = None,
+            _ => return other_key(app, key, modified),
+        }
+        return Vec::new();
+    }
+    other_key(app, key, modified)
+}
+
+/// A key that neither answers a question nor belongs to an answer.
+fn other_key(app: &mut App, key: KeyEvent, modified: bool) -> Vec<Effect> {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let press = key.kind == KeyEventKind::Press;
     match app.overlay {
         Some(Overlay::Document(_)) => return document_key(app, key.code, modified || !press),
@@ -568,6 +618,12 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         _ => {}
     }
     match key.code {
+        KeyCode::Char('/') if !modified && matches!(rest_of_yes(app), Some("" | "es")) => {
+            if let Some(Answered::Yes(before)) = app.answered {
+                app.input.truncate(before);
+            }
+            app.start_command();
+        }
         KeyCode::Char(c) if !modified => app.input.push(c),
         KeyCode::Backspace => {
             app.input.pop();
@@ -579,6 +635,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         }
         KeyCode::Enter => return enter(app),
         KeyCode::Esc => {
+            app.answered = None;
             if app.picker.take().is_none() && app.overlay.take().is_none() {
                 app.input.clear();
             }
@@ -590,6 +647,14 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         _ => {}
     }
     Vec::new()
+}
+
+/// What was typed since a `y` approved something.
+fn rest_of_yes(app: &App) -> Option<&str> {
+    match app.answered {
+        Some(Answered::Yes(before)) => app.input.get(before..),
+        _ => None,
+    }
 }
 
 /// Moves the selection of the open list.
@@ -665,8 +730,8 @@ fn paste_key(app: &mut App, code: KeyCode, modified: bool, send: bool) -> Vec<Ef
     Vec::new()
 }
 
-/// Pasted text goes into the paste area, or extends the input line as one line. It never acts as
-/// keys.
+/// Pasted text goes into the paste area, or extends the input line if it is one line. It never acts
+/// as keys.
 fn paste(app: &mut App, text: &str) {
     if app.question.is_some() || matches!(app.state, RunState::Confirming { .. }) {
         return;
@@ -683,11 +748,31 @@ fn paste(app: &mut App, text: &str) {
         Some(Overlay::Targets(_)) => return app.log("Pick a draft before you paste"),
         _ => {}
     }
-    let line = text.replace(['\r', '\n', '\t'], " ");
-    app.input.push_str(sanitize(&line).trim_end());
+    // Probably an answer for a paste area that did not open. It must not become a question.
+    if text.contains(LINE_BREAKS) {
+        app.picker = None;
+        return app.log(
+            "Not pasted: the input line takes one line without a line break. \
+             For an answer, use /submit or /review first",
+        );
+    }
+    app.answered = None;
+    app.input
+        .push_str(sanitize(&text.replace('\t', " ")).trim_end());
 }
 
 fn enter(app: &mut App) -> Vec<Effect> {
+    let rest = rest_of_yes(app).filter(|rest| !rest.contains(char::is_whitespace));
+    let rest = rest.map(str::to_owned);
+    if let (Some(Answered::Yes(before)), Some(rest)) = (app.answered.take(), rest) {
+        app.input.truncate(before);
+        if !rest.is_empty() {
+            app.log(format!(
+                "Ignored after your y: {rest}. Type it again if you meant it"
+            ));
+        }
+        return Vec::new();
+    }
     let line = std::mem::take(&mut app.input);
     if line.trim().is_empty() {
         return pick(app);
@@ -735,16 +820,11 @@ fn pick(app: &mut App) -> Vec<Effect> {
 }
 
 fn command(app: &mut App, input: Input) -> Vec<Effect> {
+    // The packets are left out: reading them changes the access times of the stored drafts, which a
+    // sandboxed agent can watch.
     let viewing = matches!(
         input,
-        Input::Projects
-            | Input::Stop
-            | Input::Status
-            | Input::Prompt
-            | Input::Packet(_)
-            | Input::Synthesis
-            | Input::Help
-            | Input::Quit
+        Input::Projects | Input::Stop | Input::Status | Input::Prompt | Input::Help | Input::Quit
     );
     if !app.idle() && !viewing {
         app.refuse_while_busy();
@@ -859,8 +939,8 @@ fn start(app: &mut App, start: Start) -> Vec<Effect> {
 fn keep_question(app: &mut App, question: String, fake: bool) {
     let line = match fake {
         true => format!("/fake {question}"),
-        false if question.starts_with('/') => format!("/new {question}"),
-        false => question,
+        false if parse(&question) == Ok(Input::Question(question.clone())) => question,
+        false => format!("/new {question}"),
     };
     if app.input.is_empty() {
         app.input = line;
@@ -1155,8 +1235,162 @@ mod tests {
         assert_eq!(app.input, "");
 
         let mut app = open();
-        update(&mut app, Msg::Paste("a\r\nb\tc\x1b\u{202e}".into()));
-        assert_eq!(app.input, "a  b c");
+        update(&mut app, Msg::Paste("a\tb\x1b\u{202e}".into()));
+        assert_eq!(app.input, "a b");
+    }
+
+    #[test]
+    fn a_paste_of_several_lines_never_becomes_a_question() {
+        let mut app = App::default();
+        update(&mut app, Msg::Refreshed(status(Slot::Done)));
+        enter(&mut app, "/submit codex");
+        for text in ["An answer\nin lines", "a\rb", "a\r\n", "a\u{2028}b"] {
+            let lines = app.log.len();
+            assert_eq!(update(&mut app, Msg::Paste(text.into())), []);
+            assert_eq!((app.input.as_str(), app.log.len()), ("", lines + 1));
+            assert_eq!(press(&mut app, KeyCode::Enter), [], "{text:?}");
+        }
+        assert!(logged(&app, "Not pasted"));
+
+        for c in "/new ".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        update(&mut app, Msg::Paste("a\nb".into()));
+        assert_eq!(app.input, "/new ");
+        update(&mut app, Msg::Paste("Why?".into()));
+        assert_eq!(press(&mut app, KeyCode::Enter).len(), 2);
+
+        // Under the list, the refusal could not be seen.
+        let mut app = open();
+        update(&mut app, Msg::Listed(vec![summary("a", None)]));
+        update(&mut app, Msg::Paste("a\nb".into()));
+        assert!(app.picker.is_none());
+    }
+
+    /// Each kind of question, in the state in which it is asked.
+    fn asking() -> Vec<App> {
+        let mut cancel = open();
+        enter(&mut cancel, "/cancel");
+        let mut stop = running();
+        enter(&mut stop, "/stop");
+        let mut delete = open();
+        update(&mut delete, Msg::Saved("runs/prompt-1.md".into()));
+        enter(&mut delete, "/run");
+        update(
+            &mut delete,
+            Msg::SavedFiles(vec!["runs/prompt-1.md".into()]),
+        );
+        vec![confirming(), cancel, stop, delete]
+    }
+
+    fn creates(effects: &[Effect]) -> bool {
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Create { .. } | Effect::FindSaved))
+    }
+
+    #[test]
+    fn a_typed_answer_never_creates_a_project() {
+        for word in [
+            "yes",
+            "no",
+            "Yes",
+            "NO",
+            "y",
+            "n",
+            "yeah",
+            "nope",
+            "no thanks",
+            "maybe",
+        ] {
+            for at_once in [false, true] {
+                for mut app in asking() {
+                    let mut effects = Vec::new();
+                    for c in word.chars() {
+                        effects.extend(press(&mut app, KeyCode::Char(c)));
+                    }
+                    if at_once {
+                        ended(&mut app);
+                    }
+                    effects.extend(press(&mut app, KeyCode::Enter));
+                    assert!(!creates(&effects), "{word}: {effects:?}");
+                    assert_eq!(app.input, "", "{word}");
+                    let yes = effects.contains(&Effect::Confirm(true));
+                    assert!(!yes || word.starts_with('y'));
+                    // The next line counts again.
+                    ended(&mut app);
+                    let next = enter(&mut app, "Why is it so?");
+                    assert!(creates(&next), "{word}: {next:?}");
+                }
+            }
+        }
+        // The question may have closed by itself, or not be asked yet.
+        for word in ["yes", "No", "y", "N"] {
+            let mut app = open();
+            assert_eq!(enter(&mut app, word), []);
+            assert!(logged(&app, "/new"));
+        }
+    }
+
+    #[test]
+    fn a_kept_question_is_not_sent_by_the_rest_of_the_answer() {
+        let mut app = open();
+        update(&mut app, Msg::Saved("runs/prompt-1.md".into()));
+        enter(&mut app, "Why?");
+        let files = || Msg::SavedFiles(vec!["runs/prompt-1.md".into()]);
+        update(&mut app, files());
+        assert_eq!(enter(&mut app, "no"), []);
+        assert_eq!(app.input, "Why?");
+        assert_eq!(press(&mut app, KeyCode::Enter), [Effect::FindSaved]);
+
+        update(&mut app, files());
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(enter(&mut app, "/status"), [Effect::ShowStatus]);
+        assert!(logged(&app, "Not entered: Why?"));
+    }
+
+    #[test]
+    fn stray_keys_do_not_join_a_command() {
+        for mut app in asking() {
+            for c in "xyz".chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            assert_eq!(app.input, "");
+            assert_eq!(enter(&mut app, "/status"), [Effect::ShowStatus]);
+        }
+        // What was typed before the question does not join it either.
+        for keys in ["/status", "n/status", "y/status"] {
+            let mut app = running();
+            press(&mut app, KeyCode::Char('w'));
+            ctrl_c(&mut app);
+            for c in keys.chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            assert_eq!(press(&mut app, KeyCode::Enter), [Effect::ShowStatus]);
+            assert!(logged(&app, "Not entered: w"));
+        }
+    }
+
+    #[test]
+    fn esc_ends_the_discarding_and_clears_nothing() {
+        let mut app = confirming();
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Esc);
+        ended(&mut app);
+        assert_eq!(enter(&mut app, "Why?").len(), 2);
+    }
+
+    #[test]
+    fn letters_after_an_answer_do_not_save_the_document() {
+        for word in ["yes", "nos"] {
+            let mut app = running();
+            show(&mut app, "text");
+            ctrl_c(&mut app);
+            press(&mut app, KeyCode::Char(word.chars().next().unwrap()));
+            ended(&mut app);
+            assert_eq!(enter(&mut app, &word[1..]), []);
+            assert_eq!(app.input, "");
+        }
     }
 
     #[test]
@@ -1204,6 +1438,8 @@ mod tests {
             "/open x",
             "/submit codex",
             "/review codex",
+            "/packet codex",
+            "/synthesis",
             "plain text",
         ] {
             let mut stopping = confirming();
@@ -1259,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn documents_can_be_viewed_while_busy_but_need_a_project() {
+    fn documents_need_a_project_and_only_the_prompt_is_shown_while_busy() {
         for (line, effect) in [
             ("/prompt", Effect::ShowPrompt),
             ("/packet codex", Effect::ShowPacket("codex".into())),
@@ -1269,7 +1505,9 @@ mod tests {
             assert_eq!(enter(&mut app, line), [], "{line}");
             assert!(logged(&app, "No project is open"), "{line}");
             assert_eq!(enter(&mut open(), line), [effect], "{line}");
-            assert_eq!(enter(&mut running(), line).len(), 1, "{line}");
+            // The others are read from files, whose access times an agent can watch.
+            let shown = usize::from(line == "/prompt");
+            assert_eq!(enter(&mut running(), line).len(), shown, "{line}");
         }
     }
 
@@ -1331,6 +1569,7 @@ mod tests {
             ("Why?", "Why?"),
             ("/new Why?", "Why?"),
             ("/new /etc?", "/new /etc?"),
+            ("/new yes", "/new yes"),
             ("/fake Why?", "/fake Why?"),
             ("/run", ""),
         ] {

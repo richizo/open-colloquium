@@ -330,11 +330,11 @@ impl Executor {
             Effect::Create { question, fake } => {
                 let c = self.coordinator()?;
                 let project = c.init(&question, fake)?;
-                self.open(project)
+                self.open_and_log(project)
             }
             Effect::Open(project) => {
                 ensure!(self.has_database()?, "Unknown project");
-                self.open(project)
+                self.open_and_log(project)
             }
             Effect::ListProjects => {
                 let projects = match self.has_database()? {
@@ -467,6 +467,11 @@ impl Executor {
                 self.open(project)
             }
             Effect::Doctor => {
+                // Opening it later, for `/projects`, would touch the stored texts while the
+                // CLIs run. The check itself reports a database that cannot be opened.
+                if self.has_database().unwrap_or(false) {
+                    let _ = self.coordinator();
+                }
                 let (settings, doctor) = (self.settings.clone(), self.doctor);
                 self.start(move |_, _| doctor(&settings.db))
             }
@@ -512,6 +517,14 @@ impl Executor {
         let status = self.coordinator()?.status(&project)?;
         self.project = Some(project);
         self.answers.push(Msg::Refreshed(status));
+        Ok(())
+    }
+
+    fn open_and_log(&mut self, project: String) -> Result<()> {
+        let question = self.coordinator()?.question(&project)?;
+        let text = format!("Open project: {project} {}", view::quoted(&question));
+        self.open(project)?;
+        self.answers.push(Msg::Log(text));
         Ok(())
     }
 
@@ -1162,6 +1175,50 @@ mod tests {
         tui.until(|app| app.status.as_ref().unwrap().cancelled);
         assert!(tui.logged("Verified"));
         assert!(tui.logged("The project is cancelled for good"));
+    }
+
+    #[test]
+    fn the_open_project_is_logged() {
+        let mut tui = runtime(fakes);
+        tui.enter("/fake Why\u{202e} so?\n");
+        let first = tui.project().to_owned();
+        assert!(tui.logged(&format!("Open project: {first} \"Why so?\"")));
+        tui.until_idle();
+        tui.enter(&format!("/fake {}\n", "long ".repeat(99)));
+        tui.until_idle();
+        let second = tui.project().to_owned();
+        let count = |tui: &Runtime, id: &str| {
+            let lines = tui.app.log.iter();
+            lines.filter(|line| line.contains(id)).count()
+        };
+        assert_eq!(count(&tui, &second), 1, "not at each refresh");
+        assert!(tui.logged("…\""));
+        tui.enter(&format!("/open {first}\n"));
+        assert_eq!(count(&tui, &first), 2);
+    }
+
+    #[test]
+    fn a_typed_yes_or_no_leaves_one_project() {
+        for word in ["yes", "no"] {
+            let mut tui = runtime(all);
+            tui.enter("Why?\n");
+            tui.until_asked();
+            tui.enter(&format!("{word}\n"));
+            tui.until_idle();
+            tui.enter("\n");
+            assert_eq!(tui.stored().projects().unwrap().len(), 1, "{word}");
+            let drafts = if word == "yes" { 3 } else { 0 };
+            assert_eq!(tui.stored().counts(tui.project()).unwrap().0, drafts);
+        }
+    }
+
+    #[test]
+    fn a_check_opens_the_database_before_a_cli_can_watch() {
+        let mut tui = runtime(broken);
+        drop(Coordinator::open(&tui.executor.settings.db).unwrap());
+        tui.enter("/doctor\n");
+        assert!(tui.executor.coordinator.is_some());
+        tui.until_idle();
     }
 
     #[test]

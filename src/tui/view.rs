@@ -20,6 +20,9 @@ use ratatui::{
 /// only an accent: text keeps the colours of the terminal.
 const ACCENT: Color = Color::Rgb(0xaa, 0x79, 0x46);
 
+/// The columns of a question quoted in the log or in the run confirmation.
+const QUOTED: usize = 40;
+
 /// How the rows of the screen are shared out.
 pub(super) struct Layout {
     question: Vec<String>,
@@ -121,6 +124,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if parts.input > 0 {
         frame.set_cursor_position((area.x + column as u16, area.y + cursor as u16));
     }
+}
+
+/// The start of a project's question, in quotes and safe to draw.
+pub(super) fn quoted(question: &str) -> String {
+    format!("\"{}\"", truncate(&clean(question), QUOTED))
 }
 
 /// One line of clean text, safe to draw.
@@ -307,7 +315,9 @@ fn list_rows(
 
 fn hint(app: &App, width: usize) -> Line<'static> {
     let commands = matching(&app.input).collect::<Vec<_>>().join("  ");
-    let hint = if let (Some(_), Some(notice)) = (&app.overlay, &app.notice) {
+    let hint = if app.ignores_letters() {
+        "Letters are ignored until Enter, Esc or /".into()
+    } else if let (Some(_), Some(notice)) = (&app.overlay, &app.notice) {
         clean(notice)
     } else if let Some(Overlay::Document(_)) = app.overlay {
         "c copies, s saves, Esc closes, PageUp and PageDown scroll".into()
@@ -648,6 +658,15 @@ mod tests {
         assert!(question.starts_with("? "), "{question}");
         assert!(question.contains("up to 7 model calls"), "{question}");
 
+        assert!(question.contains("\"Why?\""), "{question}");
+
+        let long = format!("a\x1b[2J\u{202e}\n{}", "b".repeat(500));
+        app.status = Some(status(&long));
+        let rows = screen(&app, 80, 24).join(" ");
+        let rows = rows.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(rows.contains("7 model calls for \"a[2J bbb"), "{rows}");
+        assert!(rows.contains("bb…\"? [y/N]"), "{rows}");
+
         let small = screen(&app, 20, 5).join(" ");
         assert!(small.contains('7') && small.contains("[y/N]"), "{small}");
 
@@ -658,6 +677,16 @@ mod tests {
             narrow.contains("three") && narrow.contains("[y/N]"),
             "{narrow}"
         );
+    }
+
+    #[test]
+    fn the_hint_says_when_letters_are_ignored() {
+        let mut app = with_status(status("Why?"));
+        app.question = Some(Question::CancelProject);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(text(&app).contains("Letters are ignored"));
+        press(&mut app, KeyCode::Enter);
+        assert!(!text(&app).contains("Letters are ignored"));
     }
 
     fn resized(width: u16, height: u16) -> App {
@@ -764,17 +793,19 @@ mod tests {
         for (state, question, needle) in questions {
             for width in [1, 5, 10, 14, 19, 20, 21, 24, 33, 40, 80] {
                 for height in [1, 2, 3, 4, 8, 24] {
-                    let mut app = with_status(status("Why?"));
-                    app.state = state;
-                    app.question = question;
-                    update(&mut app, Msg::Resize { width, height });
-                    // Without spaces, a word or number broken over rows still matches.
-                    let shown = screen(&app, width, height).concat().replace(' ', "");
-                    let readable = shown.contains(needle) && shown.contains("[y/N]");
-                    press(&mut app, KeyCode::Char('y'));
-                    let approved = app.state != state || app.question != question;
-                    assert_eq!(approved, width >= 20 && height >= 2, "{width}x{height}");
-                    assert!(!approved || readable, "{width}x{height} {needle}: {shown}");
+                    for name in ["Why?", &"long ".repeat(99), &"\u{6f22}".repeat(99)] {
+                        let mut app = with_status(status(name));
+                        app.state = state;
+                        app.question = question;
+                        update(&mut app, Msg::Resize { width, height });
+                        // Without spaces, a word or number broken over rows still matches.
+                        let shown = screen(&app, width, height).concat().replace(' ', "");
+                        let readable = shown.contains(needle) && shown.contains("[y/N]");
+                        press(&mut app, KeyCode::Char('y'));
+                        let approved = app.state != state || app.question != question;
+                        assert_eq!(approved, width >= 20 && height >= 2, "{width}x{height}");
+                        assert!(!approved || readable, "{width}x{height} {needle}: {shown}");
+                    }
                 }
             }
         }
