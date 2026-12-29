@@ -129,24 +129,30 @@ pub fn save(dir: &Path, kind: &str, body: &str) -> Result<PathBuf> {
     let path = dir.join(format!("{kind}-{}.md", Uuid::new_v4()));
     let advice = "start the program in another directory";
     check_private(std::slice::from_ref(&path), advice)?;
+    create_private_dir(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
+    write_new(&path, body)?;
+    Ok(path)
+}
+
+/// Fails if the file exists.
+fn write_new(path: &Path, body: &str) -> Result<()> {
     let failed = || format!("Cannot save {}", path.display());
-    create_private_dir(dir).with_context(failed)?;
     let mut file = private_file()
         .create_new(true)
-        .open(&path)
+        .open(path)
         .with_context(failed)?;
     if let Err(error) = file.write_all(body.as_bytes()) {
         // Half a document is of no use, and nobody would be reminded to delete it.
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path);
         return Err(error).with_context(failed);
     }
-    Ok(path)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{adapters::cli::private_home, testutil::temp_dir};
+    use crate::testutil::{agent_readable_dir, temp_dir};
 
     #[cfg(unix)]
     #[test]
@@ -168,12 +174,21 @@ mod tests {
 
     #[test]
     fn nothing_is_saved_where_agents_can_read() {
-        let dir = private_home("codex")
-            .unwrap()
-            .join(Uuid::new_v4().to_string());
+        let dir = agent_readable_dir();
         let error = save(&dir, "prompt", "x").unwrap_err().to_string();
         assert!(error.contains("agents can"), "{error}");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn an_existing_file_is_never_overwritten() {
+        let dir = temp_dir();
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("prompt.md");
+        fs::write(&path, "kept, and longer").unwrap();
+        write_new(&path, "new").unwrap_err();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "kept, and longer");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

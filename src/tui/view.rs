@@ -206,7 +206,7 @@ fn rule(app: &App, width: usize) -> Line<'static> {
         None => title.to_owned(),
     };
     let title = match (&app.overlay, &app.picker) {
-        (Some(Overlay::Document(Document { title, text })), _) => more(title, text.scroll),
+        (Some(Overlay::Document(Document { title, text, .. })), _) => more(title, text.scroll),
         (Some(Overlay::Targets(list)), _) => format!("Which draft does {} review?", list.agent),
         (Some(Overlay::Paste(PasteArea { agent, alias, text })), _) => {
             let what = match alias {

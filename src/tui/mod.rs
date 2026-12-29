@@ -716,11 +716,11 @@ fn reason(error: &anyhow::Error) -> String {
 mod tests {
     use super::*;
     use crate::{
-        adapters::{cli::private_home, Capabilities, Provider, ProviderError, Request},
+        adapters::{Capabilities, Provider, ProviderError, Request},
         coordinator::{Refusal, RunLock},
         protocol::ProviderInfo,
         session,
-        testutil::temp_dir,
+        testutil::{agent_readable_dir, temp_dir},
     };
     use ratatui::{
         backend::TestBackend,
@@ -1018,8 +1018,7 @@ mod tests {
 
     #[test]
     fn refused_database_location_is_reported() {
-        let home = private_home("codex").unwrap();
-        let db = home.join(format!("{}/state.sqlite", Uuid::new_v4()));
+        let db = agent_readable_dir().join("state.sqlite");
         let mut tui = runtime_at(db.clone(), broken);
         tui.enter("Why?\n");
         tui.until_idle();
@@ -1329,7 +1328,9 @@ mod tests {
         let mut tui = runtime(fakes);
         tui.enter("/fake Why?\n");
         tui.until_idle();
-        tui.enter("/prompt\nss");
+        tui.enter("/prompt\nsss");
+        assert_eq!(tui.executor.saved.len(), 1, "a held key saves once");
+        tui.enter("/prompt\ns");
         let files = tui.executor.saved.clone();
         assert_eq!(files.len(), 2);
         fs::remove_file(&files[0]).unwrap();

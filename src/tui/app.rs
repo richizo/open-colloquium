@@ -50,6 +50,8 @@ pub enum Overlay {
 pub struct Document {
     pub title: String,
     pub text: Text,
+    /// Terminals report a held key as many presses, which must not save many files.
+    saved: bool,
 }
 
 /// The drafts that an agent can review.
@@ -451,7 +453,11 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
             app.picker = None;
             let mut text = Text::new(&body);
             text.scroll = Some((0, 0));
-            app.overlay = Some(Overlay::Document(Document { title, text }));
+            app.overlay = Some(Overlay::Document(Document {
+                title,
+                text,
+                saved: false,
+            }));
             // Finds out whether all of it fits.
             app.scroll(true, Some(0));
         }
@@ -471,6 +477,9 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
         }
         Msg::Saved(path) => {
             app.saved = true;
+            if let Some(Overlay::Document(document)) = &mut app.overlay {
+                document.saved = true;
+            }
             app.log(format!(
                 "Saved {}; delete it before the next run",
                 path.display()
@@ -530,8 +539,11 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                     effects.extend(begin(app, start));
                     effects
                 }
-                _ => {
+                start => {
                     app.log("The run was not started: delete or move the saved files first");
+                    if let Some(Start::Create { question, fake }) = start {
+                        keep_question(app, question, fake);
+                    }
                     Vec::new()
                 }
             },
@@ -604,7 +616,12 @@ fn document_key(app: &mut App, code: KeyCode, other: bool) -> Vec<Effect> {
         KeyCode::Char('c') => return vec![Effect::Copy],
         // The sandboxed agents could see the size of a new file.
         KeyCode::Char('s') if !app.idle() => app.refuse_while_busy(),
-        KeyCode::Char('s') => return vec![Effect::Save],
+        KeyCode::Char('s') => match &app.overlay {
+            Some(Overlay::Document(document)) if document.saved => {
+                app.notice = Some("Saved already; the log has the name of the file".into());
+            }
+            _ => return vec![Effect::Save],
+        },
         KeyCode::Char('q') | KeyCode::Esc => app.overlay = None,
         // Starts a command, whose letters must not copy or save.
         KeyCode::Char('/') => {
@@ -836,6 +853,21 @@ fn start(app: &mut App, start: Start) -> Vec<Effect> {
         return vec![Effect::FindSaved];
     }
     begin(app, start)
+}
+
+/// Puts the question of a project that was not created back on the input line.
+fn keep_question(app: &mut App, question: String, fake: bool) {
+    let line = match fake {
+        true => format!("/fake {question}"),
+        false if question.starts_with('/') => format!("/new {question}"),
+        false => question,
+    };
+    if app.input.is_empty() {
+        app.input = line;
+    } else {
+        // Joined to the question, a command being typed would become part of it.
+        app.log(format!("Not started: {line}"));
+    }
 }
 
 fn begin(app: &mut App, start: Start) -> Vec<Effect> {
@@ -1267,6 +1299,49 @@ mod tests {
         show(&mut app, "text");
         ctrl_c(&mut app);
         assert_eq!(enter(&mut app, "/status"), [Effect::ShowStatus]);
+    }
+
+    #[test]
+    fn a_document_is_saved_once() {
+        let mut app = open();
+        show(&mut app, "text");
+        assert_eq!(press(&mut app, KeyCode::Char('s')), [Effect::Save]);
+        // Not saved, for example because the disk is full.
+        assert_eq!(press(&mut app, KeyCode::Char('s')), [Effect::Save]);
+        update(&mut app, Msg::Saved("runs/prompt-1.md".into()));
+        let lines = app.log.len();
+        assert_eq!(press(&mut app, KeyCode::Char('s')), []);
+        assert!(app.notice.as_ref().unwrap().contains("Saved already"));
+        assert_eq!(app.log.len(), lines);
+        show(&mut app, "text");
+        assert_eq!(press(&mut app, KeyCode::Char('s')), [Effect::Save]);
+    }
+
+    #[test]
+    fn a_question_that_waits_for_the_deletion_is_kept() {
+        let refused = |line: &str, answer| {
+            let mut app = open();
+            update(&mut app, Msg::Saved("runs/prompt-1.md".into()));
+            enter(&mut app, line);
+            update(&mut app, Msg::SavedFiles(vec!["runs/prompt-1.md".into()]));
+            assert_eq!(press(&mut app, answer), []);
+            app
+        };
+        for (line, kept) in [
+            ("Why?", "Why?"),
+            ("/new Why?", "Why?"),
+            ("/new /etc?", "/new /etc?"),
+            ("/fake Why?", "/fake Why?"),
+            ("/run", ""),
+        ] {
+            for answer in [KeyCode::Char('n'), KeyCode::Char('Y'), KeyCode::Esc] {
+                assert_eq!(refused(line, answer).input, kept, "{line}");
+            }
+        }
+        // A command typed over the question must not be added to it.
+        let app = refused("Why?", KeyCode::Char('/'));
+        assert_eq!(app.input, "/");
+        assert!(logged(&app, "Not started: Why?"));
     }
 
     #[test]
