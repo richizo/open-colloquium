@@ -61,6 +61,7 @@ alias next to an agent name.
 | text | new project, then the run confirmation |
 | `/new <question>`, `/fake <question>` | same; `/fake` uses fake agents and calls no model |
 | `/projects` | list the projects of this database, newest first; pick one to open |
+| `/open <id>` | open a project by its id |
 | `/run` | show the call count, confirm, run |
 | `/stop` | stop the running job |
 | `/status` | refresh and show missing work |
@@ -72,11 +73,13 @@ alias next to an agent name.
 
 ## Behaviour
 - **Confirmation:** `y` runs, anything else does not. The number shown is the
-  ceiling passed to the run, as today.
-- **While a job runs:** viewing is allowed. `/run`, `/doctor`, submitting,
-  `/cancel` and opening another project are refused. `/doctor` must be refused
-  because checking a CLI empties its private home, and submitting because agents
-  can read command lines and file sizes.
+  ceiling passed to the run, as today. The rest of a typed "yes" or "no" never
+  becomes a question.
+- **While a job runs:** the status, the project list and the research prompt can
+  be viewed. `/packet`, `/synthesis`, `/run`, `/doctor`, submitting, `/cancel` and
+  opening another project are refused. `/doctor` must be refused because checking
+  a CLI empties its private home, submitting because agents can read command lines
+  and file sizes, and the packets because agents can see when a draft is read.
 - **Stopping:** `/stop`, Ctrl-C or `/quit` during a run ask first (a second
   Ctrl-C does not ask), then stop the job and wait for it to be recorded as
   interrupted. Signals behave as in the CLI. When idle, Ctrl-C quits.
@@ -90,7 +93,8 @@ alias next to an agent name.
 - **Lock:** the run lock is taken before the confirmation and held until the
   run ends.
 - **Pasting:** pasted text goes straight to the coordinator; no file is
-  written. Copy uses the terminal clipboard escape (OSC 52), which some
+  written. The input line refuses a paste with a line break, which is probably an
+  answer. Copy uses the terminal clipboard escape (OSC 52), which some
   terminals and multiplexers block; save to a file is the fallback, and the
   screen reminds the owner to delete it before the next run.
 - **Terminal safety:** every string from an agent, a file, the database or the

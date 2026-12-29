@@ -123,7 +123,8 @@ help instead. `--db`, `--timeout` and `--allow-unverified-version` work as they 
 for `run`. Real agents need the setup under [Run with real agents](#run-with-real-agents).
 
 Type a research question to create a project. It shows the maximum number of model
-calls and runs only if you press `y`.
+calls and runs only if you press `y`. After any other letter, letters are ignored
+until Enter, Esc or `/`.
 
 | Command | Effect |
 | --- | --- |
@@ -137,11 +138,14 @@ calls and runs only if you press `y`.
 | `/help`, `/quit` | |
 
 Tab completes a command, PageUp and PageDown scroll, and Ctrl-D sends a pasted
-text. Your terminal must support bracketed paste; without it, pasted lines act as
+text. The input line refuses a paste with a line break: open `/submit` or `/review`
+first. Your terminal must support bracketed paste; without it, pasted lines act as
 typed ones.
 
-While a run is active you can view texts and the status, but not add work, save,
-verify, cancel, check the CLIs or open another project. `/stop`, `/quit` or Ctrl-C
+While a run or a CLI check is active you can view the research prompt, the project
+list and the status, but not the packets, and you cannot add work, save, verify,
+cancel, check the CLIs or open another project. Do not start another
+`open-colloquium` on the same database during a run. `/stop`, `/quit` or Ctrl-C
 ask before they stop it; a second Ctrl-C does not ask. Closing the terminal stops
 it too. **A stopped job uses up one of its three attempts.** When nothing runs,
 Ctrl-C quits.

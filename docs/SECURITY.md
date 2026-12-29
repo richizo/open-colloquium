@@ -47,7 +47,13 @@ kept blind.
 Saved documents go to `runs/` under the current directory, readable by your user
 only, and their sizes can reveal authors. Before a run the interface asks to delete
 those saved in the same session. It does not track them after you quit: delete
-them yourself before a later run. It refuses to save while a run is active.
+them yourself before a later run.
+
+While a run or a CLI check is active, the interface refuses to save, to verify and
+to show review or synthesis packets, because an agent can watch the names, sizes
+and times of the files involved. It cannot stop a second instance: do not start
+another `open-colloquium`, with or without a subcommand, on the same database
+during a run.
 
 Copying uses the OSC 52 escape, which the terminal or multiplexer may block.
 Copied text stays in the clipboard until you replace it.
