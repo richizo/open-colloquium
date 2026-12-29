@@ -13,10 +13,10 @@ use crate::store::{private_file, EventStore};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{absolute, Component, Path, PathBuf};
-use std::{fs::File, thread, time::Duration};
+use std::{fmt, fs::File, thread, time::Duration};
 use uuid::Uuid;
 
-/// Actor recorded for actions taken by the human through the CLI.
+/// Actor recorded for actions taken by the human, through the CLI or the terminal interface.
 const DIRECTOR: &str = "director";
 /// Actor recorded for actions taken by `run`.
 const COORDINATOR: &str = "coordinator";
@@ -27,15 +27,31 @@ const MAX_REFUSED_SHOWN: usize = 5;
 /// The longest host name, brackets or a dot, and a port.
 const MAX_HOST_CHARS: usize = 262;
 
-pub struct RunOptions {
+pub enum RunEvent<'a> {
+    Started {
+        agent: &'a str,
+        phase: Phase,
+    },
+    /// Follows each `Started`, unless `run` returns an error.
+    Finished {
+        agent: &'a str,
+        phase: Phase,
+        /// In one clean line. None if the output was recorded.
+        failure: Option<String>,
+    },
+}
+
+pub struct RunOptions<'a> {
     /// Limit for each job.
     pub timeout: Duration,
     /// Attempts per job in this run. `MAX_ATTEMPTS` also limits them over all runs.
     pub attempts_per_run: u32,
     /// No job starts beyond this number, even if the owner's own submissions open more jobs.
     pub max_calls: Option<usize>,
-    /// Told the agent and phase of each job that starts.
-    pub on_start: fn(&str, Phase),
+    /// Told when each job starts and ends.
+    pub on_event: &'a dyn Fn(RunEvent),
+    /// Stops the run like a signal does. The project stays usable.
+    pub cancel: CancelToken,
 }
 
 #[derive(Debug, Default)]
@@ -51,8 +67,29 @@ pub struct RunReport {
     pub missing: Vec<String>,
     /// Open jobs of the current phase that no run will start again.
     pub exhausted: Vec<String>,
-    /// Agent, phase and destinations of each job that asked for a host it may not reach.
-    pub refused: Vec<String>,
+    pub refused: Vec<Refusal>,
+}
+
+/// A job that asked for hosts it may not reach. The agent chooses the names, so they can carry an
+/// alias.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub agent: String,
+    pub phase: Phase,
+    /// The first of them, each in one clean word.
+    pub hosts: Vec<String>,
+    pub count: usize,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let more = match self.count > self.hosts.len() {
+            true => " and more, see the event log",
+            false => "",
+        };
+        let (phase, hosts) = (phase_name(self.phase), self.hosts.join(", "));
+        write!(f, "{} {phase}: {hosts}{more}", self.agent)
+    }
 }
 
 /// The right to run one project. Only one run per database can be active.
@@ -84,14 +121,19 @@ impl Frame {
     }
 }
 
-/// Strips terminal escapes and bidi overrides, which would let participant text
-/// rewrite what the reader of a packet or terminal sees.
+/// Strips terminal escapes, bidi controls and tag characters, which would let participant
+/// text rewrite what the reader of a packet or terminal sees. Other invisible characters, such
+/// as zero-width spaces, stay.
 pub fn sanitize(body: &str) -> String {
     body.chars()
         .filter(|&c| {
             matches!(c, '\n' | '\t')
                 || !(c.is_control()
-                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                    || matches!(
+                        c,
+                        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                    )
+                    || matches!(c, '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}'))
         })
         .collect()
 }
@@ -191,6 +233,11 @@ fn exhausted_jobs(state: &State) -> Vec<String> {
         .collect()
 }
 
+fn research_prompt(question: &str) -> String {
+    let instructions = include_str!("../prompts/research.md");
+    format!("{instructions}\n\nQuestion: {question}\n")
+}
+
 fn attempts(state: &State, job: &JobKey) -> u32 {
     state.jobs.get(job).map_or(0, |job| job.attempts)
 }
@@ -215,15 +262,14 @@ fn clean_egress(egress: Egress) -> Egress {
     }
 }
 
-fn refused_line(job: &JobKey, egress: &Egress) -> Option<String> {
+fn refusal(job: &JobKey, egress: &Egress) -> Option<Refusal> {
     let shown = egress.refused.iter().take(MAX_REFUSED_SHOWN);
-    let shown: Vec<_> = shown.map(String::as_str).collect();
-    let more = match egress.refused.len() - shown.len() {
-        0 => "",
-        _ => " and more, see the event log",
-    };
-    let (agent, phase) = (&job.agent, phase_name(job.phase));
-    (!shown.is_empty()).then(|| format!("{agent} {phase}: {}{more}", shown.join(", ")))
+    (!egress.refused.is_empty()).then(|| Refusal {
+        agent: job.agent.clone(),
+        phase: job.phase,
+        hosts: shown.cloned().collect(),
+        count: egress.refused.len() + egress.omitted,
+    })
 }
 
 /// A failure as it enters the log.
@@ -245,6 +291,85 @@ fn category(reason: &FailureReason) -> String {
         FailureReason::Timeout => "timed out".into(),
         FailureReason::Oversized => "output too large".into(),
         FailureReason::Interrupted => "interrupted".into(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub question: String,
+    pub fake: bool,
+    pub cancelled: bool,
+    pub drafts: usize,
+    pub reviews: usize,
+    /// Why the project cannot be read. The other fields are then empty, except `id`.
+    pub error: Option<String>,
+}
+
+/// Where one draft or review stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Slot {
+    Open,
+    /// A job left by a dead process also shows this until the next `lock_run`.
+    Running,
+    Failed,
+    Exhausted,
+    Done,
+}
+
+#[derive(Debug)]
+pub struct AgentStatus {
+    pub agent: &'static str,
+    pub draft: Slot,
+    /// Sorted by value: an order by target would tie each slot to an alias.
+    pub reviews: [Slot; 2],
+}
+
+#[derive(Debug)]
+pub struct Status {
+    pub question: String,
+    pub fake: bool,
+    pub cancelled: bool,
+    pub agents: [AgentStatus; 3],
+    pub synthesis_ready: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReviewTarget {
+    pub alias: String,
+    pub done: bool,
+}
+
+fn slot(state: &State, job: &JobKey) -> Slot {
+    if state.filled(job) {
+        return Slot::Done;
+    }
+    match state.jobs.get(job) {
+        Some(known) if known.running => Slot::Running,
+        Some(known) if known.attempts >= MAX_ATTEMPTS => Slot::Exhausted,
+        Some(known) if known.attempts > 0 => Slot::Failed,
+        _ => Slot::Open,
+    }
+}
+
+fn agent_status(state: &State, agent: &'static str) -> AgentStatus {
+    let job = |phase, target| JobKey {
+        phase,
+        agent: agent.to_owned(),
+        target,
+    };
+    let mut reviews = [Slot::Open; 2];
+    if state.drafts_complete() {
+        let others = state.drafts.iter().filter(|(author, _)| *author != agent);
+        for (review, (_, draft)) in reviews.iter_mut().zip(others) {
+            *review = slot(state, &job(Phase::Review, Some(draft.alias.clone())));
+        }
+        reviews.sort();
+    }
+    AgentStatus {
+        agent,
+        draft: slot(state, &job(Phase::Draft, None)),
+        reviews,
     }
 }
 
@@ -286,15 +411,21 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 /// Refuses a database that an agent could read, or that emptying a private home would delete.
 /// Nothing is created.
 pub fn check_location(db: &Path) -> Result<()> {
+    let paths = [db.to_path_buf(), artifacts_of(db)];
+    check_private(&paths, "use another --db path")
+}
+
+/// Refuses paths that agents could read or change. The error ends with `advice`.
+pub(crate) fn check_private(paths: &[PathBuf], advice: &str) -> Result<()> {
     // They may not exist yet, but a CLI could use them later.
     let open = open_to_agents();
     let open = open.iter().map(|path| resolve(path));
     let open = open.collect::<Result<Vec<_>>>()?;
-    for path in [db.to_path_buf(), artifacts_of(db)] {
-        let real = resolve(&path)?;
+    for path in paths {
+        let real = resolve(path)?;
         if let Some(open) = open.iter().find(|open| real.starts_with(open)) {
             bail!(
-                "{} is inside {}, which agents can read or change; use another --db path",
+                "{} is inside {}, which agents can read or change; {advice}",
                 path.display(),
                 open.display()
             );
@@ -340,8 +471,57 @@ impl Coordinator {
         Ok(project)
     }
 
+    /// Newest first. A project that cannot be read is listed with its error.
+    pub fn projects(&self) -> Result<Vec<ProjectSummary>> {
+        let ids = self.store.projects()?.into_iter();
+        Ok(ids
+            .filter(|id| check_project(id).is_ok())
+            .map(|id| self.summary(id))
+            .collect())
+    }
+
+    fn summary(&self, id: String) -> ProjectSummary {
+        match self.state(&id) {
+            Ok(state) => ProjectSummary {
+                id,
+                question: state.question,
+                fake: state.fake,
+                cancelled: state.cancelled,
+                drafts: state.drafts.len(),
+                reviews: state.reviews.len(),
+                error: None,
+            },
+            // Only the outermost message: a parser's cause can quote the damaged event.
+            Err(error) => ProjectSummary {
+                id,
+                question: String::new(),
+                fake: false,
+                cancelled: false,
+                drafts: 0,
+                reviews: 0,
+                error: Some(category(&failure(&error.to_string()))),
+            },
+        }
+    }
+
+    pub fn status(&self, project: &str) -> Result<Status> {
+        let state = self.state(project)?;
+        Ok(Status {
+            agents: AGENTS.map(|agent| agent_status(&state, agent)),
+            synthesis_ready: state.reviews_complete(),
+            question: state.question,
+            fake: state.fake,
+            cancelled: state.cancelled,
+        })
+    }
+
     pub fn question(&self, project: &str) -> Result<String> {
         Ok(self.state(project)?.question)
+    }
+
+    /// What each agent is asked to answer with its draft.
+    pub fn research_prompt(&self, project: &str) -> Result<String> {
+        Ok(research_prompt(&self.question(project)?))
     }
 
     pub fn submit(&self, project: &str, agent: &str, body: &str) -> Result<()> {
@@ -388,6 +568,30 @@ impl Coordinator {
             }
         }
         Ok(out)
+    }
+
+    /// The drafts that `reviewer` has to review, ordered by alias.
+    pub fn review_targets(&self, project: &str, reviewer: &str) -> Result<Vec<ReviewTarget>> {
+        ensure!(AGENTS.contains(&reviewer), "Unknown agent: {reviewer}");
+        let state = self.state(project)?;
+        ensure!(
+            state.drafts_complete(),
+            "Independent draft barrier is not complete"
+        );
+        let others = state
+            .drafts
+            .iter()
+            .filter(|(author, _)| *author != reviewer);
+        let mut targets: Vec<_> = others
+            .map(|(_, draft)| ReviewTarget {
+                alias: draft.alias.clone(),
+                done: state
+                    .reviews
+                    .contains_key(&(reviewer.to_owned(), draft.alias.clone())),
+            })
+            .collect();
+        targets.sort_by(|a, b| a.alias.cmp(&b.alias));
+        Ok(targets)
     }
 
     pub fn review(&self, project: &str, reviewer: &str, alias: &str, body: &str) -> Result<()> {
@@ -563,7 +767,8 @@ impl Coordinator {
         for _ in 0..options.attempts_per_run {
             let state = self.state(project)?;
             let limited = options.max_calls.is_some_and(|max| *calls >= max);
-            let stopped = state.cancelled || interrupted() || limited;
+            let stopped =
+                state.cancelled || interrupted() || options.cancel.is_cancelled() || limited;
             if stopped || state.filled(&job) || attempts(&state, &job) >= MAX_ATTEMPTS {
                 return Ok(());
             }
@@ -581,10 +786,13 @@ impl Coordinator {
                 return Err(error);
             }
             *calls += 1;
-            (options.on_start)(&job.agent, job.phase);
-            let (outcome, egress) = self.call(project, provider, &request, options.timeout)?;
+            (options.on_event)(RunEvent::Started {
+                agent: &job.agent,
+                phase: job.phase,
+            });
+            let (outcome, egress) = self.call(project, provider, &request, options)?;
             let egress = egress.map(clean_egress);
-            let refused = egress.as_ref().and_then(|e| refused_line(&job, e));
+            let refused = egress.as_ref().and_then(|e| refusal(&job, e));
             report.refused.extend(refused);
             let limit = provider
                 .capabilities()
@@ -598,20 +806,35 @@ impl Coordinator {
                     .map(|error| failure(&format!("{error:#}"))),
                 Err(ProviderError::Timeout) => Some(FailureReason::Timeout),
                 Err(ProviderError::Failed(message)) => Some(failure(&message)),
-                Err(ProviderError::Cancelled) if interrupted() => Some(FailureReason::Interrupted),
+                Err(ProviderError::Cancelled) if interrupted() || options.cancel.is_cancelled() => {
+                    Some(FailureReason::Interrupted)
+                }
                 Err(ProviderError::Cancelled) => Some(failure("cancelled")),
             };
-            match failure {
-                None => report.succeeded += 1,
+            let failure = match failure {
+                None => {
+                    report.succeeded += 1;
+                    None
+                }
                 Some(reason) => {
-                    let phase = phase_name(job.phase);
-                    let line = format!("{} {phase}: {}", job.agent, category(&reason));
-                    if !self.end_job(project, &job, reason, egress)? {
+                    let text = category(&reason);
+                    if self.end_job(project, &job, reason, egress)? {
+                        Some("cancelled".into())
+                    } else {
+                        let phase = phase_name(job.phase);
                         report.failed += 1;
-                        report.failures.push(line);
+                        report
+                            .failures
+                            .push(format!("{} {phase}: {text}", job.agent));
+                        Some(text)
                     }
                 }
-            }
+            };
+            (options.on_event)(RunEvent::Finished {
+                agent: &job.agent,
+                phase: job.phase,
+                failure,
+            });
         }
         Ok(())
     }
@@ -620,8 +843,7 @@ impl Coordinator {
     fn prompt(&self, project: &str, state: &State, job: &JobKey) -> Result<String> {
         let question = &state.question;
         let Some(target) = &job.target else {
-            let instructions = include_str!("../prompts/research.md");
-            return Ok(format!("{instructions}\n\nQuestion: {question}\n"));
+            return Ok(research_prompt(question));
         };
         let draft = state
             .drafts
@@ -637,20 +859,25 @@ impl Coordinator {
         ))
     }
 
-    /// Calls the provider while watching the log and signals, so that `cancel` and Ctrl-C can stop it.
+    /// Calls the provider while watching the log, signals and the run's token, so that `cancel`,
+    /// Ctrl-C and the caller can stop it.
     fn call(
         &self,
         project: &str,
         provider: &dyn Provider,
         request: &Request,
-        timeout: Duration,
+        options: &RunOptions,
     ) -> Result<(Result<String, ProviderError>, Option<Egress>)> {
         let token = CancelToken::default();
+        // `options` cannot go to the worker: its callback need not be `Sync`.
+        let timeout = options.timeout;
         thread::scope(|scope| {
             let worker = scope.spawn(|| provider.run_recorded(request, timeout, &token));
             while !worker.is_finished() {
                 match self.state(project) {
-                    Ok(state) if !state.cancelled && !interrupted() => {}
+                    Ok(state)
+                        if !state.cancelled && !interrupted() && !options.cancel.is_cancelled() => {
+                    }
                     Ok(_) => token.cancel(),
                     Err(error) => {
                         token.cancel();
@@ -777,6 +1004,191 @@ mod tests {
                         .unwrap();
                 }
             }
+        }
+    }
+
+    fn fail_once(c: &Coordinator, project: &str, job: &JobKey) {
+        let start = Command::StartJob(job.clone(), None);
+        c.apply(project, COORDINATOR, start).unwrap();
+        c.end_job(project, job, FailureReason::Timeout, None)
+            .unwrap();
+    }
+
+    fn slots(status: &Status, agent: &str) -> (Slot, [Slot; 2]) {
+        let found = status.agents.iter().find(|a| a.agent == agent).unwrap();
+        (found.draft, found.reviews)
+    }
+
+    #[test]
+    fn projects_lists_newest_first() {
+        let (c, _) = coordinator();
+        assert!(c.projects().unwrap().is_empty());
+        let older = drafted(&c);
+        let newer = c.init("Newer", true).unwrap();
+        c.cancel(&newer).unwrap();
+        // Another tool's stream in the same database is not a project.
+        let create = Command::Create {
+            question: "Foreign".into(),
+            fake: false,
+        };
+        c.store
+            .execute("not-a-uuid", DIRECTOR, |_| decide(None, create))
+            .unwrap();
+        let listed = c.projects().unwrap();
+        assert_eq!(
+            listed,
+            [
+                ProjectSummary {
+                    id: newer,
+                    question: "Newer".into(),
+                    fake: true,
+                    cancelled: true,
+                    drafts: 0,
+                    reviews: 0,
+                    error: None,
+                },
+                ProjectSummary {
+                    id: older,
+                    question: "Test question".into(),
+                    fake: false,
+                    cancelled: false,
+                    drafts: 3,
+                    reviews: 0,
+                    error: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn projects_lists_a_damaged_project_with_its_error() {
+        let (c, db) = coordinator();
+        let damaged = drafted(&c);
+        let healthy = c.init("Healthy", false).unwrap();
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch("DROP TRIGGER events_no_update;").unwrap();
+        raw.execute(
+            "UPDATE events SET actor='someone' WHERE project_id=?1 AND seq=2",
+            [&damaged],
+        )
+        .unwrap();
+
+        let listed = c.projects().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!((&listed[0].id, &listed[0].error), (&healthy, &None));
+        assert_eq!(listed[0].question, "Healthy");
+        assert_eq!(
+            listed[1],
+            ProjectSummary {
+                id: damaged,
+                question: String::new(),
+                fake: false,
+                cancelled: false,
+                drafts: 0,
+                reviews: 0,
+                error: Some("Hash chain broken at seq 2".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn status_shows_a_failed_review() {
+        let (c, _) = coordinator();
+        let p = drafted(&c);
+        let target = c.review_targets(&p, "claude").unwrap().remove(0).alias;
+        let job = JobKey {
+            phase: Phase::Review,
+            agent: "claude".into(),
+            target: Some(target),
+        };
+        fail_once(&c, &p, &job);
+        let status = c.status(&p).unwrap();
+        assert_eq!(slots(&status, "claude").1, [Slot::Open, Slot::Failed]);
+    }
+
+    #[test]
+    fn status_follows_the_protocol() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let status = c.status(&p).unwrap();
+        assert_eq!(status.question, "Q");
+        assert!(!status.fake && !status.cancelled && !status.synthesis_ready);
+        assert_eq!(status.agents.each_ref().map(|a| a.agent), AGENTS);
+        for agent in AGENTS {
+            assert_eq!(slots(&status, agent), (Slot::Open, [Slot::Open; 2]));
+        }
+
+        c.submit(&p, "claude", "by hand").unwrap();
+        assert_eq!(slots(&c.status(&p).unwrap(), "claude").0, Slot::Done);
+
+        let job = JobKey {
+            phase: Phase::Draft,
+            agent: "codex".into(),
+            target: None,
+        };
+        let draft = || slots(&c.status(&p).unwrap(), "codex").0;
+        fail_once(&c, &p, &job);
+        assert_eq!(draft(), Slot::Failed);
+        fail_once(&c, &p, &job);
+        let start = Command::StartJob(job.clone(), None);
+        c.apply(&p, COORDINATOR, start).unwrap();
+        // The last attempt is not spent while it is still running.
+        assert_eq!(draft(), Slot::Running);
+        c.end_job(&p, &job, FailureReason::Timeout, None).unwrap();
+        assert_eq!(draft(), Slot::Exhausted);
+
+        c.submit(&p, "codex", "second").unwrap();
+        c.submit(&p, "antigravity", "third").unwrap();
+        assert_eq!(draft(), Slot::Done);
+        assert!(!c.status(&p).unwrap().synthesis_ready);
+        review_all(&c, &p);
+        let status = c.status(&p).unwrap();
+        assert!(status.synthesis_ready);
+        for agent in AGENTS {
+            assert_eq!(slots(&status, agent), (Slot::Done, [Slot::Done; 2]));
+        }
+        c.cancel(&p).unwrap();
+        assert!(c.status(&p).unwrap().cancelled);
+        assert!(c.status("unknown").is_err());
+    }
+
+    #[test]
+    fn status_review_order_does_not_follow_aliases() {
+        for author in ["codex", "antigravity"] {
+            let (c, _) = coordinator();
+            let p = drafted(&c);
+            let drafts = aliases(&c, &p);
+            let (_, alias) = drafts.iter().find(|(agent, _)| agent == author).unwrap();
+            c.review(&p, "claude", alias, "evidence").unwrap();
+            let status = c.status(&p).unwrap();
+            assert_eq!(slots(&status, "claude").1, [Slot::Open, Slot::Done]);
+        }
+    }
+
+    #[test]
+    fn review_targets_excludes_own_draft() {
+        // Aliases are random, so several projects are needed to expose author ordering.
+        for _ in 0..12 {
+            let (c, _) = coordinator();
+            let p = c.init("Q", false).unwrap();
+            c.submit(&p, "claude", "first").unwrap();
+            c.submit(&p, "codex", "second").unwrap();
+            assert!(c.review_targets(&p, "claude").is_err());
+            c.submit(&p, "antigravity", "third").unwrap();
+            assert!(c.review_targets(&p, "nobody").is_err());
+
+            let mut others: Vec<_> = aliases(&c, &p)
+                .into_iter()
+                .filter(|(author, _)| author != "claude")
+                .map(|(_, alias)| ReviewTarget { alias, done: false })
+                .collect();
+            others.sort_by(|a, b| a.alias.cmp(&b.alias));
+            assert_eq!(c.review_targets(&p, "claude").unwrap(), others);
+
+            c.review(&p, "claude", &others[1].alias, "evidence")
+                .unwrap();
+            others[1].done = true;
+            assert_eq!(c.review_targets(&p, "claude").unwrap(), others);
         }
     }
 
@@ -1037,11 +1449,11 @@ mod tests {
             target: Some("alias".into()),
         };
         assert_eq!(
-            refused_line(&job, &egress).unwrap(),
+            refusal(&job, &egress).unwrap().to_string(),
             "codex review: h0.example:80, h1.example:80, h2.example:80, h3.example:80, \
              h4.example:80 and more, see the event log"
         );
-        assert_eq!(refused_line(&job, &Egress::default()), None);
+        assert_eq!(refusal(&job, &Egress::default()), None);
     }
 
     #[test]
@@ -1069,6 +1481,7 @@ mod tests {
     };
     use crate::protocol::FailureReason;
     use sha2::{Digest, Sha256};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1099,13 +1512,131 @@ mod tests {
         c.run(&c.lock_run(project)?, providers, options)
     }
 
-    fn options(milliseconds: u64, attempts_per_run: u32) -> RunOptions {
+    fn options(milliseconds: u64, attempts_per_run: u32) -> RunOptions<'static> {
         RunOptions {
             timeout: Duration::from_millis(milliseconds),
             attempts_per_run,
             max_calls: None,
-            on_start: |_, _| {},
+            on_event: &|_| {},
+            cancel: CancelToken::default(),
         }
+    }
+
+    #[derive(Debug)]
+    struct Seen {
+        started: bool,
+        agent: String,
+        phase: Phase,
+        failure: Option<String>,
+    }
+
+    /// Runs the project, calls `react` on each event and returns the events.
+    fn observe(
+        c: &Coordinator,
+        project: &str,
+        providers: &Providers,
+        options: RunOptions,
+        react: impl Fn(&RunEvent),
+    ) -> Vec<Seen> {
+        let seen = RefCell::new(Vec::new());
+        let record = |event: RunEvent| {
+            react(&event);
+            let (started, agent, phase, failure) = match event {
+                RunEvent::Started { agent, phase } => (true, agent, phase, None),
+                RunEvent::Finished {
+                    agent,
+                    phase,
+                    failure,
+                } => (false, agent, phase, failure),
+            };
+            let agent = agent.to_owned();
+            seen.borrow_mut().push(Seen {
+                started,
+                agent,
+                phase,
+                failure,
+            });
+        };
+        let options = RunOptions {
+            on_event: &record,
+            ..options
+        };
+        try_run(c, project, providers, options).unwrap();
+        seen.into_inner()
+    }
+
+    fn assert_paired(events: &[Seen]) {
+        assert_eq!(events.len() % 2, 0, "{events:?}");
+        for pair in events.chunks(2) {
+            assert!(pair[0].started && !pair[1].started, "{events:?}");
+            assert_eq!(
+                (&pair[0].agent, pair[0].phase),
+                (&pair[1].agent, pair[1].phase)
+            );
+        }
+    }
+
+    #[test]
+    fn run_reports_start_and_end_of_each_job() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let providers = fakes(|| FakeBehavior::Succeed);
+        let events = observe(&c, &p, &providers, options(1000, 1), |_| {});
+        assert_eq!(events.len(), 18);
+        assert_paired(&events);
+        assert!(events.iter().all(|event| event.failure.is_none()));
+    }
+
+    #[test]
+    fn run_reports_failures() {
+        let (c, _) = coordinator();
+        let p = drafted(&c);
+        let providers = scripted(&["claude"], broken);
+        let events = observe(&c, &p, &providers, options(1000, 1), |_| {});
+        assert_eq!(events.len(), 4);
+        assert_paired(&events);
+        for end in events.iter().filter(|event| !event.started) {
+            assert_eq!(end.failure.as_deref(), Some("exit code 1"));
+        }
+        let shown = format!("{events:?}");
+        for (_, alias) in aliases(&c, &p) {
+            assert!(!shown.contains(&alias[..8]), "{shown}");
+        }
+    }
+
+    #[test]
+    fn run_reports_the_end_of_a_job_in_a_cancelled_project() {
+        let (c, db) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let providers = fakes(|| FakeBehavior::Hang);
+        let events = observe(&c, &p, &providers, options(30_000, 1), |event| {
+            if matches!(event, RunEvent::Started { .. }) {
+                Coordinator::open(&db).unwrap().cancel(&p).unwrap();
+            }
+        });
+        assert_eq!(events.len(), 2);
+        assert_paired(&events);
+        assert_eq!(events[1].failure.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn cancel_handle_stops_the_run() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", true).unwrap();
+        let providers = fakes(|| FakeBehavior::Hang);
+        let options = options(30_000, MAX_ATTEMPTS);
+        let cancel = options.cancel.clone();
+        let events = observe(&c, &p, &providers, options, |event| {
+            if matches!(event, RunEvent::Started { .. }) {
+                cancel.cancel();
+            }
+        });
+        assert_eq!(events.len(), 2);
+        assert_paired(&events);
+        assert_eq!(events[1].failure.as_deref(), Some("interrupted"));
+        assert_eq!(failures(&c, &p), [FailureReason::Interrupted]);
+        assert_eq!(started(&c, &p).len(), 1);
+        assert!(!c.state(&p).unwrap().cancelled);
     }
 
     fn failures(c: &Coordinator, project: &str) -> Vec<FailureReason> {
@@ -1652,6 +2183,22 @@ mod tests {
                 .collect();
             assert!(shown.is_sorted());
         }
+    }
+
+    #[test]
+    fn invisible_direction_marks_and_tags_are_removed() {
+        for bad in [
+            '\u{200e}',
+            '\u{200f}',
+            '\u{61c}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+        ] {
+            assert_eq!(sanitize(&format!("a{bad}b")), "ab", "{bad:?}");
+        }
+        let kept = "a\u{200d}\u{61b}\u{e0080}\u{645}";
+        assert_eq!(sanitize(kept), kept);
     }
 
     const DIRTY: &str = "a\x1b]0;t\x07b\n\tc\u{202e}";

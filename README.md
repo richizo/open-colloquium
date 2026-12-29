@@ -16,8 +16,9 @@ append-only, hash-chained event log and keeps drafts and reviews as
 files verified by their hash. It implements the submission and review barriers,
 blind review and synthesis packets, cancellation and verification. `run` fills
 in drafts and reviews with Claude Code and Codex in a sandbox, or with generated
-text in a fake project. The synthesis itself, document exchange, revisions and
-Herdr automation are planned, not implemented.
+text in a fake project. A terminal interface covers the same protocol; it is newer
+than v0.1.0, so build from source or use a later release. The synthesis itself,
+document exchange, revisions and Herdr automation are planned, not implemented.
 
 Real providers were checked with manual probes of each CLI. A full real run from
 question to synthesis packet has not been done yet. Antigravity is disabled
@@ -111,6 +112,56 @@ gh attestation verify "$ARCHIVE" --repo richizo/open-colloquium \
 
 To build from source instead, install stable Rust 1.89 or later, clone the
 repository and run `cargo install --path . --locked`.
+
+## Terminal interface
+
+The v0.1.0 binary does not contain it. It needs a newer release or a build from
+source (`cargo install --path . --locked`).
+
+`open-colloquium` without a subcommand opens it; without a terminal it prints the
+help instead. `--db`, `--timeout` and `--allow-unverified-version` work as they do
+for `run`. Real agents need the setup under [Run with real agents](#run-with-real-agents).
+
+Type a research question to create a project. It shows the maximum number of model
+calls and runs only if you press `y`. After any other letter, letters are ignored
+until Enter, Esc or `/`.
+
+| Command | Effect |
+| --- | --- |
+| `/new <question>`, `/fake <question>` | new project and run; `/fake` calls no model |
+| `/projects`, `/open <id>` | pick a project, or open one by its id |
+| `/run`, `/stop`, `/status` | run the open project, stop it, show missing work |
+| `/prompt`, `/packet <agent>`, `/synthesis` | view a text; `c` copies, `s` saves, Esc closes |
+| `/submit <agent> [file]` | add a draft from a file, or paste it |
+| `/review <agent>` | pick one of the two drafts and paste the review |
+| `/verify`, `/cancel`, `/doctor` | as the CLI; `/cancel` asks first |
+| `/help`, `/quit` | |
+
+Tab completes a command, PageUp and PageDown scroll, and Ctrl-D sends a pasted
+text. The input line refuses a paste with a line break: open `/submit` or `/review`
+first. Your terminal must support bracketed paste; without it, pasted lines act as
+typed ones.
+
+While a run or a CLI check is active you can view the research prompt, the project
+list and the status, but not the packets, and you cannot add work, save, verify,
+cancel, check the CLIs or open another project. Do not start another
+`open-colloquium` on the same database during a run. `/stop`, `/quit` or Ctrl-C
+ask before they stop it; a second Ctrl-C does not ask. Closing the terminal stops
+it too. **A stopped job uses up one of its three attempts.** When nothing runs,
+Ctrl-C quits.
+
+- **You are not blind.** The status and log show no aliases, but the packets and
+  the `/review` screens let you work out who wrote what. Do not paste anything you
+  see on screen into a participating agent, except the research prompt or that
+  agent's own review packet.
+- `s` saves to `runs/` under the current directory. Before the next run, the
+  program asks to delete the files saved in the same session. **After you quit it
+  no longer knows them: delete them yourself before a later run.** The same
+  applies to answer files that you write.
+- `c` uses the OSC 52 escape, which your terminal or multiplexer may block without
+  telling the program. Save the text instead.
+
+The CLI commands below remain the scriptable way.
 
 ## Run with real agents
 

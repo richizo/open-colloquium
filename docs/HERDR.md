@@ -3,6 +3,13 @@
 The existing Herdr setup is the primary user interface. Do not introduce a
 second terminal multiplexer or a mandatory web app.
 
+The terminal interface (`open-colloquium` without a subcommand) runs inside a
+pane like any other program. It is not a second multiplexer and does not control
+Herdr. Herdr offers access to terminal output, so whoever can use it, such as an
+agent that you run by hand in another pane, may be able to read what the pane
+shows or keeps in its scrollback, including pasted answers and review packets.
+Keep such agents away from the coordinator's pane.
+
 Official documentation:
 - https://herdr.dev/tui/docs/agent-automation/
 - https://herdr.dev/tui/docs/agents/

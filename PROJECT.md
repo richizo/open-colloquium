@@ -58,7 +58,7 @@ passwords, circumventing quotas, or assuming agreement establishes truth.
 
 - [x] Sandboxed providers for Claude Code and Codex.
 - [ ] Full real run, from question to synthesis packet.
-- [ ] Interactive terminal interface with slash commands.
+- [x] Interactive terminal interface with slash commands (not in v0.1.0).
 - [ ] Pending: integration driver for Antigravity (`agy`) inside the sandbox
   ([#4](https://github.com/richizo/open-colloquium/issues/4)). Until then its
   work is added with `submit` and `review`.
@@ -74,6 +74,8 @@ With automated tests, using fake providers and stub CLIs:
 - Sandbox and proxy rules, on x86_64 only.
 - A real project needs confirmation, stays within the announced number of calls
   and stops at a barrier when a provider is missing.
+- The terminal interface completes the protocol with fake providers, keeps aliases
+  out of the status and log, and does not draw escape sequences.
 
 With manual probes that made real calls, on 2026-12-27, for Claude Code 2.1.358
 and Codex 0.180.0:
@@ -83,6 +85,7 @@ and Codex 0.180.0:
 Not verified:
 
 - A full end-to-end run with real providers.
+- The terminal interface with real providers or inside Herdr.
 - Refresh of a login token inside the sandbox; it has not been observed.
 - aarch64.
 - Antigravity, which is disabled.

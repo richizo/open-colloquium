@@ -197,8 +197,13 @@ impl EventStore {
         read()?.ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
+    /// Every stream, newest first.
     pub(crate) fn projects(&self) -> Result<Vec<String>> {
-        let mut statement = self.db.prepare("SELECT DISTINCT project_id FROM events")?;
+        // Timestamps have millisecond resolution, so insertion order breaks ties.
+        let mut statement = self.db.prepare(
+            "SELECT project_id FROM events GROUP BY project_id
+             ORDER BY min(created_at) DESC, min(rowid) DESC",
+        )?;
         let projects = statement.query_map([], |row| row.get(0))?;
         Ok(projects.collect::<rusqlite::Result<_>>()?)
     }

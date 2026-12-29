@@ -1,27 +1,25 @@
-use anyhow::{bail, ensure, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use anyhow::{bail, ensure, Result};
+use clap::{error::ErrorKind, Args, CommandFactory, Parser, Subcommand};
 use open_colloquium::{
     adapters::{
-        cli::{diagnose, private_home, provider, shell_quote, CliSpec, Diagnosis, SPECS},
+        cli::shell_quote,
         process::{install_interrupt_handler, interrupted},
-        sandbox, FakeBehavior, FakeProvider, Provider,
+        CancelToken,
     },
-    artifacts::MAX_ARTIFACT_BYTES,
-    coordinator::{check_location, phase_name, sanitize, Coordinator, RunOptions, RunReport},
-    protocol::{AGENTS, MAX_ATTEMPTS},
+    coordinator::{check_location, phase_name, Coordinator, RunEvent, RunOptions, RunReport},
+    protocol::MAX_ATTEMPTS,
+    session::{
+        diagnose_all, diagnosis_text, one_line, providers, read_input, sandbox_text,
+        timeout_and_attempts, Settings, DEFAULT_DB,
+    },
+    tui,
 };
 use std::{
-    collections::BTreeMap,
     env,
-    fs::File,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    process::exit,
 };
-
-const DEFAULT_DB: &str = ".council/state.sqlite";
-const FAKE_TIMEOUT: u64 = 30;
-const REAL_TIMEOUT: u64 = 600;
 
 /// Prints a line. Unlike `println!`, it does not panic if nobody reads the output any more: that
 /// would stop a run whose calls are already paid for.
@@ -31,15 +29,16 @@ macro_rules! say {
     }};
 }
 
-type Providers = BTreeMap<String, Box<dyn Provider>>;
-
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
     #[arg(long, default_value = DEFAULT_DB)]
     db: PathBuf,
+    #[command(flatten)]
+    limits: Limits,
+    /// Without one, the terminal interface opens.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -98,6 +97,12 @@ struct RunFlags {
     /// Allow this run to call models. Real projects need it.
     #[arg(long)]
     confirm_model_calls: bool,
+    #[command(flatten)]
+    limits: Limits,
+}
+
+#[derive(Args)]
+struct Limits {
     /// Limit for each job in seconds [default: 600, or 30 in a fake project]
     #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
@@ -106,64 +111,15 @@ struct RunFlags {
     allow_unverified_version: bool,
 }
 
-fn read_input(path: &Path) -> Result<String> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .with_context(|| format!("Cannot open {}", path.display()))?
-        .take(MAX_ARTIFACT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_ARTIFACT_BYTES,
-        "{} is larger than {MAX_ARTIFACT_BYTES} bytes",
-        path.display()
-    );
-    String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
-}
-
-fn fake_providers() -> Providers {
-    AGENTS
-        .iter()
-        .zip(1..)
-        .map(|(agent, variant)| {
-            let provider: Box<dyn Provider> =
-                Box::new(FakeProvider::new(variant, FakeBehavior::Succeed));
-            (agent.to_string(), provider)
-        })
-        .collect()
-}
-
-fn diagnose_all() -> Result<Vec<Diagnosis>> {
-    let path = env::var_os("PATH").unwrap_or_default();
-    let diagnose = |spec: &CliSpec| {
-        let home = private_home(spec.agent).context("HOME is not an absolute path")?;
-        Ok(diagnose(spec, &path, &home))
-    };
-    SPECS.iter().map(diagnose).collect()
-}
-
-/// The CLIs that are usable right now. Says why the others are not.
-fn real_providers(allow_unverified: bool) -> Result<Providers> {
-    let mut providers = Providers::new();
-    for (spec, diagnosis) in SPECS.iter().zip(diagnose_all()?) {
-        match provider(spec, &diagnosis, allow_unverified) {
-            Ok(provider) => {
-                providers.insert(spec.agent.to_owned(), provider);
-            }
-            Err(problem) => say!("Not used: {}", one_line(&problem)),
-        }
-    }
-    Ok(providers)
-}
-
 fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()> {
     install_interrupt_handler();
     // Refuses an unknown, cancelled or busy project before any CLI is started.
     let lock = c.lock_run(project)?;
     let fake = c.is_fake(project)?;
-    let providers = match fake {
-        true => fake_providers(),
-        false => real_providers(flags.allow_unverified_version)?,
-    };
+    let (providers, skipped) = providers(fake, flags.limits.allow_unverified_version)?;
+    for reason in &skipped {
+        say!("Not used: {}", one_line(reason));
+    }
     ensure!(!interrupted(), "Stopped before any model call");
     let mut confirmed = true;
     let mut max_calls = None;
@@ -186,15 +142,17 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
         );
     }
     let report = if confirmed {
-        let (timeout, attempts_per_run) = match fake {
-            true => (FAKE_TIMEOUT, MAX_ATTEMPTS),
-            false => (REAL_TIMEOUT, 1),
-        };
+        let (timeout, attempts_per_run) = timeout_and_attempts(fake, flags.limits.timeout);
         let options = RunOptions {
-            timeout: Duration::from_secs(flags.timeout.unwrap_or(timeout)),
+            timeout,
             attempts_per_run,
             max_calls,
-            on_start: |agent, phase| say!("Started: {agent} {}", phase_name(phase)),
+            on_event: &|event| {
+                if let RunEvent::Started { agent, phase } = event {
+                    say!("Started: {agent} {}", phase_name(phase));
+                }
+            },
+            cancel: CancelToken::default(),
         };
         c.run(&lock, &providers, options)?
     } else {
@@ -254,10 +212,10 @@ fn print_missing(db: &Path, project: &str, flags: &RunFlags, missing: &[String])
         say!("  {prefix} {command}");
     }
     let mut again = format!("run {project}");
-    if flags.allow_unverified_version {
+    if flags.limits.allow_unverified_version {
         again += " --allow-unverified-version";
     }
-    if let Some(timeout) = flags.timeout {
+    if let Some(timeout) = flags.limits.timeout {
         again += &format!(" --timeout {timeout}");
     }
     say!(
@@ -277,52 +235,39 @@ fn argument(text: &str) -> String {
 }
 
 fn doctor() -> Result<()> {
-    match sandbox::supported() {
-        Ok(()) => println!("Sandbox: available"),
-        Err(error) => println!("Sandbox: unavailable: {error:#}"),
-    }
+    println!("{}", sandbox_text());
     for diagnosis in diagnose_all()? {
-        print_diagnosis(&diagnosis);
+        println!("{}", diagnosis_text(&diagnosis));
     }
     Ok(())
 }
 
-/// Paths come from the environment and could rewrite what the terminal shows.
-fn one_line(text: &str) -> String {
-    sanitize(text).replace(['\n', '\t'], " ")
-}
-
-fn print_diagnosis(diagnosis: &Diagnosis) {
-    let verified = diagnosis.verified_version;
-    let binary = diagnosis.binary.as_ref();
-    let binary = binary.map_or("not found".into(), |path| {
-        one_line(&path.display().to_string())
-    });
-    let version = match &diagnosis.version {
-        Some(version) if diagnosis.is_verified_version() => format!("{version} (verified)"),
-        Some(version) => format!("{version} (not verified; the verified version is {verified})"),
-        None => format!("unknown (the verified version is {verified})"),
-    };
-    let login = match diagnosis.subscription_login {
-        true => "subscription",
-        false => "not confirmed",
-    };
-    let status = match &diagnosis.problem {
-        Some(problem) => &one_line(problem),
-        None if diagnosis.is_verified_version() => "ready",
-        None => "not usable by default: the version is not verified",
-    };
-    println!(
-        "\n{}\n  binary: {binary}\n  version: {version}\n  private home: {}\n  login: {login}\n  status: {status}",
-        diagnosis.agent,
-        one_line(&diagnosis.home.display().to_string())
-    );
+fn interactive(db: PathBuf, limits: Limits) -> Result<()> {
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        let _ = write!(io::stderr(), "{}", Cli::command().render_help());
+        exit(2);
+    }
+    tui::run(Settings {
+        db,
+        allow_unverified_version: limits.allow_unverified_version,
+        timeout: limits.timeout,
+    })
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        return interactive(cli.db, cli.limits);
+    };
+    if cli.limits.timeout.is_some() || cli.limits.allow_unverified_version {
+        let message = "--timeout and --allow-unverified-version go after `run`, or without a \
+                       subcommand";
+        Cli::command()
+            .error(ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
     // Checked before the database is opened, which would create it.
-    if matches!(cli.command, Command::Doctor) {
+    if matches!(command, Command::Doctor) {
         // The checks empty the private homes, which would delete a database there.
         if cli.db.exists() {
             check_location(&cli.db)?;
@@ -330,13 +275,9 @@ fn main() -> Result<()> {
         return doctor();
     }
     let c = Coordinator::open(&cli.db)?;
-    match cli.command {
+    match command {
         Command::Init { question, fake } => println!("{}", c.init(&question, fake)?),
-        Command::Prompt { project } => println!(
-            "{}\n\nQuestion: {}",
-            include_str!("../prompts/research.md"),
-            c.question(&project)?
-        ),
+        Command::Prompt { project } => print!("{}", c.research_prompt(&project)?),
         Command::Submit {
             project,
             agent,

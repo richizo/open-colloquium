@@ -32,6 +32,9 @@ flowchart TD
   - proxy: filtering CONNECT proxy, the child's intended way to the network
   - home, tree: locking and emptying of each CLI's private home
 - coordinator: use cases, packet construction and job execution
+- session: provider setup shared by the CLI and the terminal interface
+- tui: terminal interface; input parsing, state update and drawing are apart from
+  the effects, and a run goes to a worker thread with its own coordinator
 
 ## Real runs
 
