@@ -182,7 +182,7 @@
         <a class="button primary" href="#quick-start">Get started <span aria-hidden="true">↓</span></a>
         <a class="button secondary" href="https://github.com/richizo/open-colloquium">View source <span aria-hidden="true">↗</span></a>
       </div>
-      <p class="stage"><strong>v0.1.0</strong> · Early prototype · Claude Code and Codex on Linux, Antigravity by hand</p>
+      <p class="stage"><strong>v0.2.0</strong> · Early prototype · Claude Code and Codex on Linux, Antigravity by hand</p>
     </div>
     <div class="council" aria-labelledby="council-title">
       <div class="council-head"><h2 id="council-title">The research council</h2><span>3 AGENTS</span></div>
@@ -232,7 +232,7 @@
       <div class="actions"><a class="button secondary" href="https://github.com/richizo/open-colloquium/blob/main/docs/ARCHITECTURE.md">Architecture ↗</a></div>
     </div>
     <div class="status-grid">
-      <article class="status-card"><h3>Available in the prototype</h3><ul><li>Hash-chained event log and verification</li><li>Write-once drafts and submission barriers</li><li>Blind review and synthesis packets</li><li>Drafts and reviews by Claude Code and Codex in a Linux sandbox, checked with manual probes but not yet in a full real run</li><li>Drafts and reviews with fake providers, without model calls</li><li>Terminal interface with slash commands, not in v0.1.0: build from source or use a newer release</li></ul></article>
+      <article class="status-card"><h3>Available in the prototype</h3><ul><li>Hash-chained event log and verification</li><li>Write-once drafts and submission barriers</li><li>Blind review and synthesis packets</li><li>Drafts and reviews by Claude Code and Codex in a Linux sandbox, checked with manual probes but not yet in a full real run</li><li>Drafts and reviews with fake providers, without model calls</li><li>Terminal interface with slash commands</li></ul></article>
       <article class="status-card"><h3>Planned milestones</h3><ul><li>Antigravity driver and Herdr integration</li><li>Controlled document and evidence exchange</li><li>Rebuttal, revision and the synthesis itself</li></ul></article>
       <p class="note"><strong>Research integrity:</strong> only agents started by the coordinator are sandboxed. For agents you run by hand, blind review is a logical protocol, not a security boundary. Report style or self-identifying content can still reveal an author.</p>
     </div>
@@ -241,12 +241,12 @@
   <section class="content quick" id="quick-start" aria-labelledby="start-title">
     <div>
       <h2 id="start-title">Start a conversation.</h2>
-      <p>Download the Linux x86_64 binary and work in a private directory. The terminal interface is not in v0.1.0; it needs a newer release or a build from source. Real agents need Linux with Landlock ABI 4 and one login per CLI. You can also pass prompts and reports by hand.</p>
+      <p>Download the Linux x86_64 binary and work in a private directory. Real agents need Linux with Landlock ABI 4 and one login per CLI. You can also pass prompts and reports by hand.</p>
       <div class="actions"><a class="button primary" href="https://github.com/richizo/open-colloquium#install">Full quick start ↗</a><a class="button secondary" href="https://github.com/richizo/open-colloquium/releases/latest">Releases ↗</a></div>
     </div>
     <div class="terminal" aria-label="Terminal quick start">
       <div class="terminal-top"><span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span><b>Terminal</b></div>
-      <pre><code>V=v0.1.0
+      <pre><code>V=v0.2.0
 F=open-colloquium-$V-x86_64-linux.tar.gz
 U=https://github.com/richizo/open-colloquium/releases/download/$V
 curl -fLO $U/$F -fLO $U/SHA256SUMS
