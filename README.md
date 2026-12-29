@@ -11,14 +11,14 @@ Project site: <https://richizo.github.io/open-colloquium/>
 
 ## Status
 
-Early prototype (v0.1.0). The Rust CLI records every state change in an
+Early prototype (v0.2.0). The Rust CLI records every state change in an
 append-only, hash-chained event log and keeps drafts and reviews as
 files verified by their hash. It implements the submission and review barriers,
 blind review and synthesis packets, cancellation and verification. `run` fills
 in drafts and reviews with Claude Code and Codex in a sandbox, or with generated
-text in a fake project. A terminal interface covers the same protocol; it is newer
-than v0.1.0, so build from source or use a later release. The synthesis itself,
-document exchange, revisions and Herdr automation are planned, not implemented.
+text in a fake project. A terminal interface covers the same protocol. The
+synthesis itself, document exchange, revisions and Herdr automation are planned,
+not implemented.
 
 Real providers were checked with manual probes of each CLI. A full real run from
 question to synthesis packet has not been done yet. Antigravity is disabled
@@ -90,7 +90,7 @@ Releases provide a binary for Linux on x86_64 with glibc 2.35 or later. There
 are no builds for Windows or macOS.
 
 ```sh
-VERSION=v0.1.0
+VERSION=v0.2.0
 ARCHIVE=open-colloquium-$VERSION-x86_64-linux.tar.gz
 URL=https://github.com/richizo/open-colloquium/releases/download/$VERSION
 curl -fLO "$URL/$ARCHIVE" -fLO "$URL/SHA256SUMS"
@@ -114,9 +114,6 @@ To build from source instead, install stable Rust 1.89 or later, clone the
 repository and run `cargo install --path . --locked`.
 
 ## Terminal interface
-
-The v0.1.0 binary does not contain it. It needs a newer release or a build from
-source (`cargo install --path . --locked`).
 
 `open-colloquium` without a subcommand opens it; without a terminal it prints the
 help instead. `--db`, `--timeout` and `--allow-unverified-version` work as they do

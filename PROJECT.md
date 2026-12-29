@@ -58,7 +58,7 @@ passwords, circumventing quotas, or assuming agreement establishes truth.
 
 - [x] Sandboxed providers for Claude Code and Codex.
 - [ ] Full real run, from question to synthesis packet.
-- [x] Interactive terminal interface with slash commands (not in v0.1.0).
+- [x] Interactive terminal interface with slash commands.
 - [ ] Pending: integration driver for Antigravity (`agy`) inside the sandbox
   ([#4](https://github.com/richizo/open-colloquium/issues/4)). Until then its
   work is added with `submit` and `review`.
