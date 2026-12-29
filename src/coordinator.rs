@@ -264,6 +264,82 @@ fn category(reason: &FailureReason) -> String {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub question: String,
+    pub fake: bool,
+    pub cancelled: bool,
+    pub drafts: usize,
+    pub reviews: usize,
+}
+
+/// Where one draft or review stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Slot {
+    Open,
+    Running,
+    Failed,
+    Exhausted,
+    Done,
+}
+
+#[derive(Debug)]
+pub struct AgentStatus {
+    pub agent: &'static str,
+    pub draft: Slot,
+    /// Sorted by value: an order by target would tie each slot to an alias.
+    pub reviews: [Slot; 2],
+}
+
+#[derive(Debug)]
+pub struct Status {
+    pub question: String,
+    pub fake: bool,
+    pub cancelled: bool,
+    pub agents: [AgentStatus; 3],
+    pub synthesis_ready: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReviewTarget {
+    pub alias: String,
+    pub done: bool,
+}
+
+fn slot(state: &State, job: &JobKey) -> Slot {
+    if state.filled(job) {
+        return Slot::Done;
+    }
+    match state.jobs.get(job) {
+        Some(known) if known.running => Slot::Running,
+        Some(known) if known.attempts >= MAX_ATTEMPTS => Slot::Exhausted,
+        Some(known) if known.attempts > 0 => Slot::Failed,
+        _ => Slot::Open,
+    }
+}
+
+fn agent_status(state: &State, agent: &'static str) -> AgentStatus {
+    let job = |phase, target| JobKey {
+        phase,
+        agent: agent.to_owned(),
+        target,
+    };
+    let mut reviews = [Slot::Open; 2];
+    if state.drafts_complete() {
+        let others = state.drafts.iter().filter(|(author, _)| *author != agent);
+        for (review, (_, draft)) in reviews.iter_mut().zip(others) {
+            *review = slot(state, &job(Phase::Review, Some(draft.alias.clone())));
+        }
+        reviews.sort();
+    }
+    AgentStatus {
+        agent,
+        draft: slot(state, &job(Phase::Draft, None)),
+        reviews,
+    }
+}
+
 pub struct Coordinator {
     db: PathBuf,
     store: EventStore,
@@ -356,6 +432,35 @@ impl Coordinator {
         Ok(project)
     }
 
+    /// Newest first.
+    pub fn projects(&self) -> Result<Vec<ProjectSummary>> {
+        let ids = self.store.projects()?.into_iter();
+        ids.filter(|id| check_project(id).is_ok())
+            .map(|id| {
+                let state = self.state(&id)?;
+                Ok(ProjectSummary {
+                    id,
+                    question: state.question,
+                    fake: state.fake,
+                    cancelled: state.cancelled,
+                    drafts: state.drafts.len(),
+                    reviews: state.reviews.len(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn status(&self, project: &str) -> Result<Status> {
+        let state = self.state(project)?;
+        Ok(Status {
+            agents: AGENTS.map(|agent| agent_status(&state, agent)),
+            synthesis_ready: state.reviews_complete(),
+            question: state.question,
+            fake: state.fake,
+            cancelled: state.cancelled,
+        })
+    }
+
     pub fn question(&self, project: &str) -> Result<String> {
         Ok(self.state(project)?.question)
     }
@@ -404,6 +509,30 @@ impl Coordinator {
             }
         }
         Ok(out)
+    }
+
+    /// The drafts that `reviewer` has to review, ordered by alias.
+    pub fn review_targets(&self, project: &str, reviewer: &str) -> Result<Vec<ReviewTarget>> {
+        ensure!(AGENTS.contains(&reviewer), "Unknown agent: {reviewer}");
+        let state = self.state(project)?;
+        ensure!(
+            state.drafts_complete(),
+            "Independent draft barrier is not complete"
+        );
+        let others = state
+            .drafts
+            .iter()
+            .filter(|(author, _)| *author != reviewer);
+        let mut targets: Vec<_> = others
+            .map(|(_, draft)| ReviewTarget {
+                alias: draft.alias.clone(),
+                done: state
+                    .reviews
+                    .contains_key(&(reviewer.to_owned(), draft.alias.clone())),
+            })
+            .collect();
+        targets.sort_by(|a, b| a.alias.cmp(&b.alias));
+        Ok(targets)
     }
 
     pub fn review(&self, project: &str, reviewer: &str, alias: &str, body: &str) -> Result<()> {
@@ -817,6 +946,143 @@ mod tests {
                         .unwrap();
                 }
             }
+        }
+    }
+
+    fn fail_once(c: &Coordinator, project: &str, job: &JobKey) {
+        let start = Command::StartJob(job.clone(), None);
+        c.apply(project, COORDINATOR, start).unwrap();
+        c.end_job(project, job, FailureReason::Timeout, None)
+            .unwrap();
+    }
+
+    fn slots(status: &Status, agent: &str) -> (Slot, [Slot; 2]) {
+        let found = status.agents.iter().find(|a| a.agent == agent).unwrap();
+        (found.draft, found.reviews)
+    }
+
+    #[test]
+    fn projects_lists_newest_first() {
+        let (c, _) = coordinator();
+        assert!(c.projects().unwrap().is_empty());
+        let older = drafted(&c);
+        let newer = c.init("Newer", true).unwrap();
+        c.cancel(&newer).unwrap();
+        // Another tool's stream in the same database is not a project.
+        let create = Command::Create {
+            question: "Foreign".into(),
+            fake: false,
+        };
+        c.store
+            .execute("not-a-uuid", DIRECTOR, |_| decide(None, create))
+            .unwrap();
+        let listed = c.projects().unwrap();
+        assert_eq!(
+            listed,
+            [
+                ProjectSummary {
+                    id: newer,
+                    question: "Newer".into(),
+                    fake: true,
+                    cancelled: true,
+                    drafts: 0,
+                    reviews: 0,
+                },
+                ProjectSummary {
+                    id: older,
+                    question: "Test question".into(),
+                    fake: false,
+                    cancelled: false,
+                    drafts: 3,
+                    reviews: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn status_follows_the_protocol() {
+        let (c, _) = coordinator();
+        let p = c.init("Q", false).unwrap();
+        let status = c.status(&p).unwrap();
+        assert_eq!(status.question, "Q");
+        assert!(!status.fake && !status.cancelled && !status.synthesis_ready);
+        assert_eq!(status.agents.each_ref().map(|a| a.agent), AGENTS);
+        for agent in AGENTS {
+            assert_eq!(slots(&status, agent), (Slot::Open, [Slot::Open; 2]));
+        }
+
+        c.submit(&p, "claude", "by hand").unwrap();
+        assert_eq!(slots(&c.status(&p).unwrap(), "claude").0, Slot::Done);
+
+        let job = JobKey {
+            phase: Phase::Draft,
+            agent: "codex".into(),
+            target: None,
+        };
+        let draft = || slots(&c.status(&p).unwrap(), "codex").0;
+        fail_once(&c, &p, &job);
+        assert_eq!(draft(), Slot::Failed);
+        fail_once(&c, &p, &job);
+        let start = Command::StartJob(job.clone(), None);
+        c.apply(&p, COORDINATOR, start).unwrap();
+        // The last attempt is not spent while it is still running.
+        assert_eq!(draft(), Slot::Running);
+        c.end_job(&p, &job, FailureReason::Timeout, None).unwrap();
+        assert_eq!(draft(), Slot::Exhausted);
+
+        c.submit(&p, "codex", "second").unwrap();
+        c.submit(&p, "antigravity", "third").unwrap();
+        assert_eq!(draft(), Slot::Done);
+        assert!(!c.status(&p).unwrap().synthesis_ready);
+        review_all(&c, &p);
+        let status = c.status(&p).unwrap();
+        assert!(status.synthesis_ready);
+        for agent in AGENTS {
+            assert_eq!(slots(&status, agent), (Slot::Done, [Slot::Done; 2]));
+        }
+        c.cancel(&p).unwrap();
+        assert!(c.status(&p).unwrap().cancelled);
+        assert!(c.status("unknown").is_err());
+    }
+
+    #[test]
+    fn status_review_order_does_not_follow_aliases() {
+        for author in ["codex", "antigravity"] {
+            let (c, _) = coordinator();
+            let p = drafted(&c);
+            let drafts = aliases(&c, &p);
+            let (_, alias) = drafts.iter().find(|(agent, _)| agent == author).unwrap();
+            c.review(&p, "claude", alias, "evidence").unwrap();
+            let status = c.status(&p).unwrap();
+            assert_eq!(slots(&status, "claude").1, [Slot::Open, Slot::Done]);
+        }
+    }
+
+    #[test]
+    fn review_targets_excludes_own_draft() {
+        // Aliases are random, so several projects are needed to expose author ordering.
+        for _ in 0..12 {
+            let (c, _) = coordinator();
+            let p = c.init("Q", false).unwrap();
+            c.submit(&p, "claude", "first").unwrap();
+            c.submit(&p, "codex", "second").unwrap();
+            assert!(c.review_targets(&p, "claude").is_err());
+            c.submit(&p, "antigravity", "third").unwrap();
+            assert!(c.review_targets(&p, "nobody").is_err());
+
+            let mut others: Vec<_> = aliases(&c, &p)
+                .into_iter()
+                .filter(|(author, _)| author != "claude")
+                .map(|(_, alias)| ReviewTarget { alias, done: false })
+                .collect();
+            others.sort_by(|a, b| a.alias.cmp(&b.alias));
+            assert_eq!(c.review_targets(&p, "claude").unwrap(), others);
+
+            c.review(&p, "claude", &others[1].alias, "evidence")
+                .unwrap();
+            others[1].done = true;
+            assert_eq!(c.review_targets(&p, "claude").unwrap(), others);
         }
     }
 
