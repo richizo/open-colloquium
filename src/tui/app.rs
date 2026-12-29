@@ -4,7 +4,10 @@
 use crate::{
     coordinator::{phase_name, sanitize, ProjectSummary, Slot, Status},
     protocol::Phase,
-    tui::command::{complete, parse, Input},
+    tui::{
+        command::{complete, parse, Input},
+        view::{layout, log_line},
+    },
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -40,6 +43,11 @@ pub struct Picker {
 pub enum Msg {
     Key(KeyEvent),
     Paste(String),
+    /// The size of the terminal, sent at the start and on every change.
+    Resize {
+        width: u16,
+        height: u16,
+    },
     /// The run is ready and waits for `Confirm`. The runtime must discard keys that were typed
     /// before this question could be seen.
     Planned {
@@ -103,8 +111,10 @@ pub enum Effect {
 pub struct App {
     pub input: String,
     pub log: Vec<String>,
-    /// Log lines between the last one shown and the end.
-    pub scroll: usize,
+    /// The last log row shown, as a line and a row of it; `None` follows the end.
+    pub scroll: Option<(usize, usize)>,
+    /// Width and height of the terminal; unknown until the first `Resize`.
+    size: Option<(u16, u16)>,
     pub state: RunState,
     pub question: Option<Question>,
     /// The open project.
@@ -119,7 +129,11 @@ pub struct App {
     broken_run: bool,
 }
 
+/// The page while the size is unknown.
 const PAGE: usize = 10;
+/// The smallest window in which the short form of every question fits, so that `y` may answer it.
+const MIN_WIDTH: u16 = 20;
+const MIN_HEIGHT: u16 = 2;
 
 const HELP: &str = "\
 Type a research question to start a project, or a command:
@@ -152,13 +166,94 @@ impl App {
         })
     }
 
+    /// The form of `prompt` for a window where that one does not fit.
+    pub fn short_prompt(&self) -> Option<String> {
+        if let RunState::Confirming { calls } = self.state {
+            return Some(format!("{calls} calls? [y/N]"));
+        }
+        Some(match self.question? {
+            Question::CancelProject => "Cancel project? [y/N]".into(),
+            Question::Stop { quit } => {
+                let what = if self.doctor { "Wait" } else { "Stop" };
+                let quit = if quit { " and quit" } else { "" };
+                format!("{what}{quit}? [y/N]")
+            }
+        })
+    }
+
+    fn readable(&self) -> bool {
+        self.size
+            .is_none_or(|(width, height)| width >= MIN_WIDTH && height >= MIN_HEIGHT)
+    }
+
+    /// How many rows the log line takes on the screen.
+    fn rows(&self, line: usize) -> usize {
+        let width = self.size.map_or(usize::MAX, |(width, _)| width.into());
+        log_line(&self.log[line], width.max(1)).len()
+    }
+
+    /// The row that is `count` rows before this one, or the first.
+    fn back(&self, (mut line, mut row): (usize, usize), mut count: usize) -> (usize, usize) {
+        while count > row {
+            if line == 0 {
+                return (0, 0);
+            }
+            count -= row + 1;
+            line -= 1;
+            row = self.rows(line) - 1;
+        }
+        (line, row - count)
+    }
+
+    /// The row that is `count` rows after this one, if the log goes that far.
+    fn forward(
+        &self,
+        (mut line, mut row): (usize, usize),
+        mut count: usize,
+    ) -> Option<(usize, usize)> {
+        loop {
+            let left = self.rows(line) - 1 - row;
+            if count <= left {
+                return Some((line, row + count));
+            }
+            count -= left + 1;
+            line += 1;
+            row = 0;
+            if line == self.log.len() {
+                return None;
+            }
+        }
+    }
+
+    /// Moves the log view by the rows that it shows.
+    fn page(&mut self, older: bool) {
+        let Some(last) = self.log.len().checked_sub(1) else {
+            return;
+        };
+        let height = self.size.map_or(PAGE, |(width, height)| {
+            layout(self, width.into(), height.into()).body.max(1)
+        });
+        let end = (last, self.rows(last) - 1);
+        // The last row of the first page. There is none if the whole log fits.
+        let Some(top) = self.forward((0, 0), height - 1) else {
+            self.scroll = None;
+            return;
+        };
+        let shown = self.scroll.map_or(end, |(line, row)| {
+            let line = line.min(last);
+            (line, row.min(self.rows(line) - 1)).max(top)
+        });
+        let next = if older {
+            Some(self.back(shown, height).max(top))
+        } else {
+            self.forward(shown, height)
+        };
+        self.scroll = next.filter(|&next| next < end);
+    }
+
     fn log(&mut self, text: impl AsRef<str>) {
         for line in text.as_ref().lines() {
             self.log.push(line.to_owned());
-            // A scrolled view stays where it is.
-            if self.scroll > 0 {
-                self.scroll += 1;
-            }
         }
     }
 
@@ -215,6 +310,7 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
         Msg::Key(key) if key.kind != KeyEventKind::Release => return on_key(app, key),
         Msg::Key(_) => {}
         Msg::Paste(text) => paste(app, &text),
+        Msg::Resize { width, height } => app.size = Some((width, height)),
         Msg::Planned {
             calls,
             open,
@@ -277,6 +373,11 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         if key.kind != KeyEventKind::Press {
             return Vec::new();
         }
+        // Nothing is approved that the owner could not read.
+        if yes && !app.readable() {
+            app.log("The window is too small to confirm; enlarge it");
+            return Vec::new();
+        }
         // A command typed over the question must keep its `/`, or it becomes a research question.
         match key.code {
             KeyCode::Char(c) if !modified && !matches!(c, 'y' | 'Y' | 'n' | 'N') => {
@@ -335,10 +436,8 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                 picker.selected = (picker.selected + 1).min(picker.projects.len() - 1);
             }
         }
-        KeyCode::PageUp => {
-            app.scroll = (app.scroll + PAGE).min(app.log.len().saturating_sub(1));
-        }
-        KeyCode::PageDown => app.scroll = app.scroll.saturating_sub(PAGE),
+        KeyCode::PageUp => app.page(true),
+        KeyCode::PageDown => app.page(false),
         _ => {}
     }
     Vec::new()
@@ -1100,6 +1199,41 @@ mod tests {
         assert!(line.contains('b') && line.contains("damaged"));
     }
 
+    fn resize(app: &mut App, width: u16, height: u16) {
+        assert_eq!(update(app, Msg::Resize { width, height }), []);
+    }
+
+    #[test]
+    fn y_is_refused_while_the_window_is_too_small() {
+        for (width, height) in [(19, 40), (80, 1), (0, 0)] {
+            let mut app = confirming();
+            resize(&mut app, width, height);
+            assert_eq!(press(&mut app, KeyCode::Char('y')), []);
+            assert_eq!(app.state, RunState::Confirming { calls: 4 });
+            assert!(logged(&app, "too small to confirm"));
+            assert_eq!(app.input, "");
+            resize(&mut app, 20, 2);
+            assert_eq!(press(&mut app, KeyCode::Char('y')), [Effect::Confirm(true)]);
+
+            let mut app = running();
+            enter(&mut app, "/stop");
+            resize(&mut app, width, height);
+            assert_eq!(press(&mut app, KeyCode::Char('y')), []);
+            assert_eq!(app.question, Some(Question::Stop { quit: false }));
+            assert_eq!(press(&mut app, KeyCode::Char('n')), []);
+            assert_eq!(app.question, None);
+            // A second Ctrl-C does not depend on reading the question.
+            ctrl_c(&mut app);
+            assert_eq!(ctrl_c(&mut app), [Effect::StopRun]);
+
+            let mut app = open();
+            enter(&mut app, "/cancel");
+            resize(&mut app, width, height);
+            assert_eq!(press(&mut app, KeyCode::Char('y')), []);
+            assert_eq!(app.question, Some(Question::CancelProject));
+        }
+    }
+
     #[test]
     fn editing_completion_and_scrolling() {
         let mut app = App::default();
@@ -1115,8 +1249,15 @@ mod tests {
         update(&mut app, Msg::Log("one\ntwo".into()));
         assert_eq!(app.log, ["one", "two"]);
         press(&mut app, KeyCode::PageUp);
-        assert_eq!(app.scroll, 1);
+        assert_eq!(app.scroll, None, "everything fits");
+        update(&mut app, Msg::Log("line\n".repeat(30)));
+        press(&mut app, KeyCode::PageUp);
+        assert!(app.scroll.is_some());
+        let anchor = app.scroll;
+        update(&mut app, Msg::Log("newer".into()));
+        assert_eq!(app.scroll, anchor, "a scrolled view stays where it is");
         press(&mut app, KeyCode::PageDown);
-        assert_eq!(app.scroll, 0);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.scroll, None);
     }
 }

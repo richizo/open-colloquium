@@ -19,34 +19,65 @@ use ratatui::{
 /// only an accent: text keeps the colours of the terminal.
 const ACCENT: Color = Color::Rgb(0xaa, 0x79, 0x46);
 
+/// How the rows of the screen are shared out.
+pub(super) struct Layout {
+    question: Vec<String>,
+    question_rows: usize,
+    header: usize,
+    status: Vec<String>,
+    status_rows: usize,
+    rule: usize,
+    /// The rows of the log or the project list, which is also the size of a page.
+    pub(super) body: usize,
+    input: usize,
+    hint: usize,
+}
+
+pub(super) fn layout(app: &App, width: usize, height: usize) -> Layout {
+    let mut question = app.prompt().map_or_else(Vec::new, |prompt| {
+        wrap(&format!("? {}", clean(&prompt)), width)
+    });
+    if question.len() > height {
+        let short = app.short_prompt().unwrap_or_default();
+        question = wrap(&clean(&short), width);
+    }
+    let status = app.status.as_ref().map_or_else(Vec::new, status_rows);
+
+    // On a small screen the parts that are listed first win.
+    let mut free = height;
+    let mut take = |wanted: usize| {
+        let taken = wanted.min(free);
+        free -= taken;
+        taken
+    };
+    let question_rows = take(question.len());
+    let input = take(1);
+    let header = take(1);
+    let status_rows = take(status.len());
+    let body_min = take(1);
+    let hint = take(1);
+    let rule = usize::from(free >= 2);
+    free -= rule;
+    Layout {
+        question,
+        question_rows,
+        header,
+        status,
+        status_rows,
+        rule,
+        body: body_min + free,
+        input,
+        hint,
+    }
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     if area.is_empty() {
         return;
     }
     let width = area.width.into();
-    let question = app.prompt().map_or_else(Vec::new, |prompt| {
-        wrap(&format!("? {}", clean(&prompt)), width)
-    });
-    let status = app.status.as_ref().map_or_else(Vec::new, status_rows);
-
-    // On a small screen the parts that are listed first win.
-    let mut free = usize::from(area.height);
-    let mut take = |wanted: usize| {
-        let taken = wanted.min(free);
-        free -= taken;
-        taken
-    };
-    let input_rows = take(1);
-    let question_rows = take(question.len());
-    let header_rows = take(1);
-    let status_rows = take(status.len());
-    let body_min = take(1);
-    let hint_rows = take(1);
-    let rule_rows = usize::from(free >= 2);
-    free -= rule_rows;
-    let body_rows = body_min + free;
-
+    let parts = layout(app, width, area.height.into());
     let mut y = area.y;
     let mut put = |line: Line, rows: usize| {
         if rows > 0 {
@@ -54,31 +85,31 @@ pub fn draw(frame: &mut Frame, app: &App) {
             y += 1;
         }
     };
-    put(header(app, width), header_rows);
-    for line in status.into_iter().take(status_rows) {
-        put(Line::raw(truncate(&line, width)), 1);
+    put(header(app, width), parts.header);
+    for line in parts.status.iter().take(parts.status_rows) {
+        put(Line::raw(truncate(line, width)), 1);
     }
-    put(rule(app, width), rule_rows);
+    put(rule(app, width), parts.rule);
     let mut body = match &app.picker {
-        Some(picker) => picker_rows(picker, width, body_rows),
-        None => log_rows(app, width, body_rows),
+        Some(picker) => picker_rows(picker, width, parts.body),
+        None => log_rows(app, width, parts.body),
     };
-    body.resize_with(body_rows, Line::default);
+    body.resize_with(parts.body, Line::default);
     for line in body {
         put(line, 1);
     }
     // The end of the question holds the choices, so it is what stays.
     let style = Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED);
-    for line in &question[question.len() - question_rows..] {
+    for line in &parts.question[parts.question.len() - parts.question_rows..] {
         put(Line::styled(format!("{line:width$}"), style), 1);
     }
     let input = tail(&clean(&app.input), width.saturating_sub(3));
     let column = (2 + Span::raw(&input).width()).min(width - 1);
     let prompt = Span::styled("> ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
-    let cursor = header_rows + status_rows + rule_rows + body_rows + question_rows;
-    put(Line::from(vec![prompt, Span::raw(input)]), input_rows);
-    put(hint(app, width), hint_rows);
-    if input_rows > 0 {
+    let cursor = parts.header + parts.status_rows + parts.rule + parts.body + parts.question_rows;
+    put(Line::from(vec![prompt, Span::raw(input)]), parts.input);
+    put(hint(app, width), parts.hint);
+    if parts.input > 0 {
         frame.set_cursor_position((area.x + column as u16, area.y + cursor as u16));
     }
 }
@@ -153,7 +184,7 @@ fn agent_row(agent: &AgentStatus, fake: bool) -> String {
         reviews = format!("{reviews}, {}", word(second));
     }
     format!(
-        "{:<12} draft: {:<8} reviews {done}/2: {reviews}",
+        "{:<12} draft: {:<16} reviews {done}/2: {reviews}",
         agent.agent,
         word(agent.draft),
     )
@@ -162,32 +193,45 @@ fn agent_row(agent: &AgentStatus, fake: bool) -> String {
 /// A separator that names what is under it.
 fn rule(app: &App, width: usize) -> Line<'static> {
     let title = match &app.picker {
-        Some(_) => "Projects".into(),
-        None if app.scroll > 0 => format!("Log, {} newer lines below", app.scroll),
-        None => "Log".into(),
+        Some(_) => "Projects",
+        None if app.scroll.is_some() => "Log, more below",
+        None => "Log",
     };
     let line = format!("── {title} {}", "─".repeat(width));
     Line::styled(cut(&line, width).0.to_owned(), Style::new().fg(ACCENT))
 }
 
-/// The wrapped log, ending `scroll` lines before the end. Only what fits is wrapped.
+pub(super) fn log_line(line: &str, width: usize) -> Vec<String> {
+    wrap(&clean(line), width)
+}
+
+/// The wrapped log, ending at the row `scroll`. Only what fits is wrapped.
 fn log_rows(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
-    let end = app.log.len() - app.scroll.min(app.log.len().saturating_sub(1));
-    let mut rows = Vec::new();
-    for line in app.log[..end].iter().rev() {
+    let Some(last) = app.log.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    let (line, row) = app.scroll.unwrap_or((last, usize::MAX));
+    let line = line.min(last);
+    let mut first = log_line(&app.log[line], width);
+    let after = first.split_off(row.saturating_add(1).min(first.len()));
+    let mut rows: Vec<String> = first.into_iter().rev().collect();
+    for older in app.log[..line].iter().rev() {
         if rows.len() >= height {
             break;
         }
-        rows.extend(wrap(&clean(line), width).into_iter().rev());
+        rows.extend(log_line(older, width).into_iter().rev());
     }
     rows.truncate(height);
     rows.reverse();
     // Scrolled to the start, what follows fills the rest.
-    for line in &app.log[end..] {
-        if rows.len() >= height {
-            break;
+    let newer = app.log[line + 1..].iter();
+    let mut newer = newer.flat_map(|line| log_line(line, width));
+    rows.extend(after);
+    while rows.len() < height {
+        match newer.next() {
+            Some(row) => rows.push(row),
+            None => break,
         }
-        rows.extend(wrap(&clean(line), width));
     }
     rows.truncate(height);
     rows.into_iter().map(Line::raw).collect()
@@ -216,7 +260,7 @@ fn hint(app: &App, width: usize) -> Line<'static> {
         format!("Tab completes: {commands}")
     } else if app.picker.is_some() {
         "Up and Down select, Enter opens, Esc closes".into()
-    } else if app.scroll > 0 {
+    } else if app.scroll.is_some() {
         "PageDown shows newer lines".into()
     } else if app.input.is_empty() {
         "Type a research question, or /help".into()
@@ -323,7 +367,11 @@ mod tests {
         testutil::temp_dir,
         tui::app::{update, Msg, Picker, Question, RunState},
     };
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{
+        backend::TestBackend,
+        crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+        Terminal,
+    };
     use std::cell::RefCell;
 
     /// The screen as one string per row.
@@ -542,19 +590,132 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_log_shows_its_end_and_scrolls() {
+    fn resized(width: u16, height: u16) -> App {
         let mut app = App::default();
+        update(&mut app, Msg::Resize { width, height });
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        update(app, Msg::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    /// The rows under the rule and above the input line.
+    fn log_part(app: &App, width: u16, height: u16) -> Vec<String> {
+        let rows = screen(app, width, height);
+        let from = rows.iter().position(|row| row.starts_with("──")).unwrap();
+        let to = rows.iter().position(|row| row.starts_with("> ")).unwrap();
+        let rows = rows[from + 1..to].iter();
+        rows.map(|row| row.trim_end().to_owned())
+            .filter(|row| !row.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn the_log_shows_its_end_and_pages_back() {
+        let mut app = resized(100, 30);
         app.log = (0..50).map(|n| format!("line {n:02}")).collect();
         let bottom = text(&app);
         assert!(bottom.contains("line 49") && !bottom.contains("line 00"));
-        app.scroll = 10;
+        press(&mut app, KeyCode::PageUp);
         let scrolled = text(&app);
-        assert!(scrolled.contains("line 39") && !scrolled.contains("line 40"));
-        assert!(scrolled.contains("10 newer"), "{scrolled}");
-        app.scroll = 49;
-        let top = text(&app);
-        assert!(top.contains("line 00") && top.contains("line 05"));
+        assert!(!scrolled.contains("line 49"));
+        assert!(scrolled.contains("more below"), "{scrolled}");
+        for _ in 0..10 {
+            press(&mut app, KeyCode::PageUp);
+        }
+        let top = log_part(&app, 100, 30);
+        assert_eq!((top[0].as_str(), top.len()), ("line 00", 26));
+    }
+
+    #[test]
+    fn paging_skips_no_row_and_reaches_the_middle_of_a_long_line() {
+        let (width, height) = (30, 10);
+        let long: Vec<String> = (0..60).map(|n| format!("w{n:02}")).collect();
+        let mut app = resized(width, height);
+        app.log = (0..10).map(|n| format!("before {n}")).collect();
+        app.log.push(long.join(" "));
+        app.log.extend((0..10).map(|n| format!("after {n}")));
+        let every: Vec<String> = app
+            .log
+            .iter()
+            .flat_map(|line| wrap(line, width.into()))
+            .map(|row| row.trim_end().to_owned())
+            .collect();
+        assert!(every.len() > 25, "the long line takes several rows");
+
+        // Pages may overlap, but each must continue where the last one began or before.
+        let mut seen = log_part(&app, width, height);
+        let mut start = every.len() - seen.len();
+        assert_eq!(seen, every[start..]);
+        while start > 0 {
+            press(&mut app, KeyCode::PageUp);
+            let page = log_part(&app, width, height);
+            let at = every.windows(page.len()).position(|w| w == page).unwrap();
+            assert!(at < start && at + page.len() >= start, "{page:?}");
+            start = at;
+        }
+        let mut end = seen.len();
+        while app.scroll.is_some() {
+            press(&mut app, KeyCode::PageDown);
+            seen = log_part(&app, width, height);
+            let at = every.windows(seen.len()).position(|w| w == seen).unwrap();
+            assert!(at + seen.len() >= end, "{seen:?}");
+            if end < every.len() {
+                assert!(at <= every.len() - seen.len());
+            }
+            end = at + seen.len();
+        }
+        assert_eq!(end, every.len());
+    }
+
+    #[test]
+    fn every_question_is_readable_or_cannot_be_approved() {
+        let questions: [(RunState, Option<Question>, &str); 5] = [
+            (RunState::Confirming { calls: 7 }, None, "7"),
+            (
+                RunState::Confirming { calls: usize::MAX },
+                None,
+                "18446744073709551615",
+            ),
+            (
+                RunState::Running,
+                Some(Question::Stop { quit: true }),
+                "quit",
+            ),
+            (
+                RunState::Checking,
+                Some(Question::Stop { quit: false }),
+                "Stop",
+            ),
+            (RunState::Idle, Some(Question::CancelProject), "Cancel"),
+        ];
+        for (state, question, needle) in questions {
+            for width in [1, 5, 10, 14, 19, 20, 21, 24, 33, 40, 80] {
+                for height in [1, 2, 3, 4, 8, 24] {
+                    let mut app = with_status(status("Why?"));
+                    app.state = state;
+                    app.question = question;
+                    update(&mut app, Msg::Resize { width, height });
+                    // Without spaces, a word or number broken over rows still matches.
+                    let shown = screen(&app, width, height).concat().replace(' ', "");
+                    let readable = shown.contains(needle) && shown.contains("[y/N]");
+                    press(&mut app, KeyCode::Char('y'));
+                    let approved = app.state != state || app.question != question;
+                    assert_eq!(approved, width >= 20 && height >= 2, "{width}x{height}");
+                    assert!(!approved || readable, "{width}x{height} {needle}: {shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_reviews_column_does_not_move() {
+        let mut status = status("Why?");
+        status.agents[2].draft = Slot::Exhausted;
+        let rows = screen(&with_status(status), 80, 24);
+        let column = |agent| row(&rows, agent).find("reviews");
+        assert_eq!(column("claude"), column("antigravity"));
     }
 
     #[test]
@@ -604,7 +765,7 @@ mod tests {
                 projects: vec![summary(&wide)],
                 selected: 0,
             });
-            for scroll in [0, 1, usize::MAX] {
+            for scroll in [None, Some((0, 0)), Some((usize::MAX, usize::MAX))] {
                 app.scroll = scroll;
                 for (width, height) in [(20, 5), (300, 100), (1, 1), (0, 0), (2, 40)] {
                     screen(&app, width, height);
