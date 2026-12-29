@@ -32,6 +32,28 @@ events.
 The output of `run` pairs reviewers with aliases. Do not give it to a
 participating agent.
 
+## Terminal interface
+
+The owner is not blind. The status and the log never put an alias next to an agent
+name, but the review packets, the `/review` screens and the synthesis packet let
+the owner work out authorship. Nothing on screen reaches an agent unless someone
+copies it there: do not paste it into a participating agent, except the research
+prompt or that agent's own review packet.
+
+Anything else that can read the terminal, such as a multiplexer's pane output or
+scrollback, can read these texts too. An agent run by hand with such access is not
+kept blind.
+
+Saved documents go to `runs/` under the current directory, readable by your user
+only, and their sizes can reveal authors. Before a run the interface asks to delete
+those saved in the same session. It does not track them after you quit: delete
+them yourself before a later run. It refuses to save while a run is active.
+
+Copying uses the OSC 52 escape, which the terminal or multiplexer may block.
+Copied text stays in the clipboard until you replace it.
+
+The restrictions below also apply to runs started from the interface.
+
 ## Agents started by `run`
 
 If the kernel cannot enforce all of the following, real providers do not run.
