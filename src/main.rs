@@ -2,28 +2,23 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use open_colloquium::{
     adapters::{
-        cli::{diagnose, private_home, provider, shell_quote, CliSpec, Diagnosis, SPECS},
+        cli::{shell_quote, Diagnosis},
         process::{install_interrupt_handler, interrupted},
-        sandbox, CancelToken, FakeBehavior, FakeProvider, Provider,
+        sandbox, CancelToken,
     },
     artifacts::MAX_ARTIFACT_BYTES,
     coordinator::{
         check_location, phase_name, sanitize, Coordinator, RunEvent, RunOptions, RunReport,
     },
-    protocol::{AGENTS, MAX_ATTEMPTS},
+    protocol::MAX_ATTEMPTS,
+    session::{diagnose_all, providers, timeout_and_attempts, DEFAULT_DB},
 };
 use std::{
-    collections::BTreeMap,
     env,
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
 };
-
-const DEFAULT_DB: &str = ".council/state.sqlite";
-const FAKE_TIMEOUT: u64 = 30;
-const REAL_TIMEOUT: u64 = 600;
 
 /// Prints a line. Unlike `println!`, it does not panic if nobody reads the output any more: that
 /// would stop a run whose calls are already paid for.
@@ -32,8 +27,6 @@ macro_rules! say {
         let _ = writeln!(io::stdout(), $($text)*);
     }};
 }
-
-type Providers = BTreeMap<String, Box<dyn Provider>>;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -122,50 +115,15 @@ fn read_input(path: &Path) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
-fn fake_providers() -> Providers {
-    AGENTS
-        .iter()
-        .zip(1..)
-        .map(|(agent, variant)| {
-            let provider: Box<dyn Provider> =
-                Box::new(FakeProvider::new(variant, FakeBehavior::Succeed));
-            (agent.to_string(), provider)
-        })
-        .collect()
-}
-
-fn diagnose_all() -> Result<Vec<Diagnosis>> {
-    let path = env::var_os("PATH").unwrap_or_default();
-    let diagnose = |spec: &CliSpec| {
-        let home = private_home(spec.agent).context("HOME is not an absolute path")?;
-        Ok(diagnose(spec, &path, &home))
-    };
-    SPECS.iter().map(diagnose).collect()
-}
-
-/// The CLIs that are usable right now. Says why the others are not.
-fn real_providers(allow_unverified: bool) -> Result<Providers> {
-    let mut providers = Providers::new();
-    for (spec, diagnosis) in SPECS.iter().zip(diagnose_all()?) {
-        match provider(spec, &diagnosis, allow_unverified) {
-            Ok(provider) => {
-                providers.insert(spec.agent.to_owned(), provider);
-            }
-            Err(problem) => say!("Not used: {}", one_line(&problem)),
-        }
-    }
-    Ok(providers)
-}
-
 fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()> {
     install_interrupt_handler();
     // Refuses an unknown, cancelled or busy project before any CLI is started.
     let lock = c.lock_run(project)?;
     let fake = c.is_fake(project)?;
-    let providers = match fake {
-        true => fake_providers(),
-        false => real_providers(flags.allow_unverified_version)?,
-    };
+    let (providers, skipped) = providers(fake, flags.allow_unverified_version)?;
+    for reason in &skipped {
+        say!("Not used: {}", one_line(reason));
+    }
     ensure!(!interrupted(), "Stopped before any model call");
     let mut confirmed = true;
     let mut max_calls = None;
@@ -188,12 +146,9 @@ fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()
         );
     }
     let report = if confirmed {
-        let (timeout, attempts_per_run) = match fake {
-            true => (FAKE_TIMEOUT, MAX_ATTEMPTS),
-            false => (REAL_TIMEOUT, 1),
-        };
+        let (timeout, attempts_per_run) = timeout_and_attempts(fake, flags.timeout);
         let options = RunOptions {
-            timeout: Duration::from_secs(flags.timeout.unwrap_or(timeout)),
+            timeout,
             attempts_per_run,
             max_calls,
             on_event: &|event| {
