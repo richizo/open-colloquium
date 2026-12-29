@@ -2,87 +2,29 @@
   <img src="site/brand/logo/logo-readme.svg" alt="Open Colloquium" width="440">
 </h1>
 
-A local-first research coordinator for independent AI investigations, blind peer
-review, and evidence-driven decisions. Designed for terminal workflows and
-future integration with Herdr. It calls Claude Code and Codex with your own
-subscription logins. Google Antigravity takes part by hand for now.
+A terminal tool that has AI coding agents answer a research question
+independently and then review each other without knowing who wrote what. You
+remain the director and get a packet to write the synthesis from.
 
-Project site: <https://richizo.github.io/open-colloquium/>
+![Simulated demo of the terminal interface; no models were called](site/demo.gif)
 
-## Status
+[Project site](https://richizo.github.io/open-colloquium/) · early prototype (v0.2.0)
 
-Early prototype (v0.2.0). The Rust CLI records every state change in an
-append-only, hash-chained event log and keeps drafts and reviews as
-files verified by their hash. It implements the submission and review barriers,
-blind review and synthesis packets, cancellation and verification. `run` fills
-in drafts and reviews with Claude Code and Codex in a sandbox, or with generated
-text in a fake project. A terminal interface covers the same protocol. The
-synthesis itself, document exchange, revisions and Herdr automation are planned,
-not implemented.
+## How it works
 
-Real providers were checked with manual probes of each CLI. A full real run from
-question to synthesis packet has not been done yet. Antigravity is disabled
-because it needs to listen on a local port, which the sandbox denies
-([#4](https://github.com/richizo/open-colloquium/issues/4)).
+1. **Draft.** Each agent answers the question on its own.
+2. **Review.** Once all three drafts are in, each agent reviews the other two,
+   which carry random aliases instead of names.
+3. **Synthesize.** After the six reviews, you get one packet with drafts and
+   critiques. Writing the synthesis is still up to you.
 
-Databases created before the event log are not supported; use a new `--db` path.
-Later ones are upgraded when opened: their artifact files get new names. This is
-one-way, because earlier versions do not find the renamed files. Back up the
-database and its `artifacts` directory together first if you may need to go back.
+Blind review hides names, not writing style or self-identifying content.
 
-## Architecture overview
-
-The target architecture keeps orchestration, identity mapping, and persistence
-under coordinator control. Herdr provides the terminal workspace; provider
-adapters connect authenticated agent sessions without requiring a separate web UI.
-
-```mermaid
-flowchart TD
-    U[Human director] <--> H[Herdr terminal workspace]
-    H <--> C[Open Colloquium - Rust coordinator]
-    C <--> A[Provider adapters]
-    A <--> O[OpenAI Codex]
-    A <--> N[Anthropic Claude Code]
-    A <--> G[Google Antigravity]
-    C --> W[Serialized database writes]
-    W --> S[(SQLite state and identity map)]
-    S --> C
-    C <--> F[Controlled filesystem artifact store]
-    C --> B[Blind review packet builder]
-    B --> A
-```
-
-The coordinator is the sole owner of the identity map. Agents receive only
-phase-specific inputs and approved artifacts, not direct database access.
-SQLite stores the event log, the only source of protocol state. The artifact
-store next to it holds drafts and reviews. The hash chain detects corruption and
-naive edits (every read checks it), but not someone with write access who
-rewrites the whole chain or removes its newest events. Agents started by `run`
-are confined by the kernel; agents that you run by hand are not. Backups and
-encryption are hardening goals, not guarantees.
-
-## Research and blind peer-review workflow
-
-```mermaid
-flowchart TD
-    Q[Research question] --> A[Independent investigation A]
-    Q --> B[Independent investigation B]
-    Q --> C[Independent investigation C]
-    A --> D[Freeze original submissions]
-    B --> D
-    C --> D
-    D --> E{All three submitted?}
-    E -->|Yes| F[Random aliases and blind review packets]
-    F --> G[Each agent reviews the other two reports]
-    G --> H{All six reviews submitted?}
-    H -->|Yes| I[Revision and rebuttal - planned]
-    I --> J[Auditable synthesis - planned, packet only today]
-    J --> K[Consensus, dissent, evidence and next steps]
-```
-
-Both barriers block progression until their required submissions arrive. Initial
-reports remain immutable. Blind review reduces attribution bias but does not
-prevent inference from writing style or self-identifying content.
+Claude Code and Codex run automatically, in a Linux sandbox, with your own
+subscriptions. Google Antigravity takes part by hand
+([#4](https://github.com/richizo/open-colloquium/issues/4)). A full real run
+from question to packet has not been done yet. Document exchange, revisions, an
+automated synthesis and Herdr automation are planned, not implemented.
 
 ## Install
 
@@ -100,9 +42,13 @@ sha256sum -c SHA256SUMS && tar -xzf "$ARCHIVE" open-colloquium &&
 
 `~/.local/bin` must be on `PATH`.
 
+<details>
+<summary>Verify the download, or build from source</summary>
+
 `SHA256SUMS` comes from the same release as the archive, so it only detects a
 damaged download. With the GitHub CLI you can also check that this repository's
-release workflow built the archive from that tag. Run this before installing:
+release workflow built the archive from that tag (needs a recent `gh` with
+`gh attestation`). Run this before installing:
 
 ```sh
 gh attestation verify "$ARCHIVE" --repo richizo/open-colloquium \
@@ -113,15 +59,49 @@ gh attestation verify "$ARCHIVE" --repo richizo/open-colloquium \
 To build from source instead, install stable Rust 1.89 or later, clone the
 repository and run `cargo install --path . --locked`.
 
-## Terminal interface
+</details>
 
-`open-colloquium` without a subcommand opens it; without a terminal it prints the
-help instead. `--db`, `--timeout` and `--allow-unverified-version` work as they do
-for `run`. Real agents need the setup under [Run with real agents](#run-with-real-agents).
+## Set up the agents
 
-Type a research question to create a project. It shows the maximum number of model
-calls and runs only if you press `y`. After any other letter, letters are ignored
-until Enter, Esc or `/`.
+Skip this to try it with `/fake`, which calls no model. Real agents need:
+
+- Linux 6.7 or later with Landlock ABI 4 enabled (x86_64; aarch64 is untested).
+  There is no unconfined fallback.
+- `claude` and `codex` (complete package) on `PATH`, each with a subscription.
+  API key logins are refused.
+- No `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` set.
+
+Log each CLI into its own private home, once:
+
+```sh
+mkdir -m 700 -p ~/.config/open-colloquium ~/.config/open-colloquium/claude ~/.config/open-colloquium/codex
+CLAUDE_CONFIG_DIR=~/.config/open-colloquium/claude command claude auth login
+CODEX_HOME=~/.config/open-colloquium/codex command codex login
+open-colloquium doctor   # checks the setup; calls no model
+```
+
+Keep nothing else in those directories: `doctor` and `run` delete everything but
+the login file. `command` bypasses shell aliases, which could add flags.
+If `XDG_CONFIG_HOME` is set, use it instead of `~/.config`. The verified versions
+are Claude Code 2.1.358 and Codex 0.180.0; others need
+`--allow-unverified-version` and their tool restrictions were not checked.
+
+## Use it
+
+Start in a private directory, because projects are stored in
+`.council/state.sqlite` under it:
+
+```sh
+open-colloquium
+```
+
+Databases from earlier versions are upgraded when opened, which renames their
+artifact files. This is one-way, as earlier versions do not find the renamed
+files: back up the database and its `artifacts` directory together first if you
+may need to go back. Databases from before the event log are not supported.
+
+Type a question. It shows the maximum number of model calls and runs only if you
+press `y`.
 
 | Command | Effect |
 | --- | --- |
@@ -134,72 +114,44 @@ until Enter, Esc or `/`.
 | `/verify`, `/cancel`, `/doctor` | as the CLI; `/cancel` asks first |
 | `/help`, `/quit` | |
 
-Tab completes a command, PageUp and PageDown scroll, and Ctrl-D sends a pasted
-text. The input line refuses a paste with a line break: open `/submit` or `/review`
-first. Your terminal must support bracketed paste; without it, pasted lines act as
-typed ones.
+Tab completes, PageUp and PageDown scroll, Ctrl-D sends a pasted text.
 
-While a run or a CLI check is active you can view the research prompt, the project
-list and the status, but not the packets, and you cannot add work, save, verify,
-cancel, check the CLIs or open another project. Do not start another
-`open-colloquium` on the same database during a run. `/stop`, `/quit` or Ctrl-C
-ask before they stop it; a second Ctrl-C does not ask. Closing the terminal stops
-it too. **A stopped job uses up one of its three attempts.** When nothing runs,
-Ctrl-C quits.
+> [!IMPORTANT]
+> - **You are not blind.** Never paste what you see on screen into a
+>   participating agent, except the research prompt or its own review packet.
+> - Delete saved files and answer files, wherever they are, before the next run.
+>   The program only offers to delete the ones saved in the current session.
+> - A stopped or failed job uses up one of its three attempts.
+> - Agents can see the command lines of all processes: keep secrets out of them
+>   while a run is active. Prefer a dedicated account for each CLI.
+> - During a run, do not `submit` or `review` from another shell, do not start a
+>   second instance on the same database, and never show a participating agent
+>   the output of `run`.
 
-- **You are not blind.** The status and log show no aliases, but the packets and
-  the `/review` screens let you work out who wrote what. Do not paste anything you
-  see on screen into a participating agent, except the research prompt or that
-  agent's own review packet.
-- `s` saves to `runs/` under the current directory. Before the next run, the
-  program asks to delete the files saved in the same session. **After you quit it
-  no longer knows them: delete them yourself before a later run.** The same
-  applies to answer files that you write.
-- `c` uses the OSC 52 escape, which your terminal or multiplexer may block without
-  telling the program. Save the text instead.
+<details>
+<summary>More about the terminal interface</summary>
 
-The CLI commands below remain the scriptable way.
+`open-colloquium` without a subcommand opens it; without a terminal it prints the
+help instead. `--db`, `--timeout` and `--allow-unverified-version` work as they do
+for `run`. Real agents need the setup under [Run with real agents](#set-up-the-agents).
 
-## Run with real agents
+After any other letter at a question, letters are ignored until Enter, Esc or `/`.
+The input line refuses a paste with a line break: open `/submit` or `/review`
+first. Your terminal must support bracketed paste; without it, pasted lines act
+as typed ones. `c` uses the OSC 52 escape, which your terminal may block without
+telling the program; save the text instead.
 
-Requirements:
+While a run or a CLI check is active you can view the prompt, the project list and
+the status, but not the packets, and you cannot add work, save, verify, cancel,
+check the CLIs or open another project. Do not start another `open-colloquium` on
+the same database during a run. `/stop`, `/quit` or Ctrl-C ask before stopping;
+a second Ctrl-C does not ask. Closing the terminal stops the run too. When
+nothing runs, Ctrl-C quits.
 
-- Linux on x86_64 or aarch64 (aarch64 is untested), with Landlock ABI 4 enabled
-  in the kernel (Linux 6.7 or later). There is no unconfined fallback.
-- `claude` and `codex` on `PATH`, each with a subscription. API key logins are
-  refused. `codex` must be installed as its complete package.
-- No `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` set. Upstream proxies are not
-  supported yet.
+</details>
 
-### Log in once
-
-Each CLI gets a private home, separate from your usual login:
-
-```sh
-mkdir -m 700 -p ~/.config/open-colloquium ~/.config/open-colloquium/claude ~/.config/open-colloquium/codex
-CLAUDE_CONFIG_DIR=~/.config/open-colloquium/claude command claude auth login
-CODEX_HOME=~/.config/open-colloquium/codex command codex login
-```
-
-`command` bypasses shell aliases, which could add flags. If `XDG_CONFIG_HOME` is
-set, use it instead of `~/.config`. Keep nothing else in these directories:
-`doctor` and `run` delete everything there except the login file. They refuse a
-home that holds a SQLite database, unless a CLI that they started left it there.
-
-### Check the setup
-
-```sh
-open-colloquium doctor
-```
-
-It shows whether the sandbox is available and, for each CLI, its binary, version,
-private home, login type and status. No model is called.
-
-The verified versions are Claude Code 2.1.358 and Codex 0.180.0. `run` skips any
-other version unless you add `--allow-unverified-version`. The tool restrictions
-were not checked with other versions.
-
-### Run
+<details>
+<summary>Command line, for scripts</summary>
 
 Projects are stored in `.council/state.sqlite` under the current directory. Run
 every command from the same private directory, or pass `--db <PATH>`.
@@ -249,9 +201,7 @@ The database cannot be in a directory that an agent CLI can read or next to the
 private homes. See the [security model](docs/SECURITY.md) for what the sandbox does
 not cover.
 
-## Run by hand
-
-This needs no agent CLI setup. Work in a private directory:
+To run every agent by hand, with no CLI setup, work in a private directory:
 
 ```sh
 mkdir -p runs
@@ -282,8 +232,6 @@ A shared OS account with unrestricted file access is not a security boundary.
 The current prototype strips author metadata at export but cannot guarantee
 anonymity if the report content itself identifies its author.
 
-## Other commands
-
 ```sh
 open-colloquium verify "$PROJECT"   # check the event chain and artifact hashes
 open-colloquium cancel "$PROJECT"   # stop a project for good
@@ -291,15 +239,15 @@ open-colloquium cancel "$PROJECT"   # stop a project for good
 open-colloquium run "$(open-colloquium init --fake 'Dry run')"
 ```
 
-## Roadmap and technical design
+</details>
 
-See [PROJECT.md](PROJECT.md), [architecture](docs/ARCHITECTURE.md),
-[security model](docs/SECURITY.md), and [Herdr integration](docs/HERDR.md).
-See [AGENTS.md](AGENTS.md) for implementation instructions.
+## Documentation
 
-## Contributing
+[Specification and roadmap](PROJECT.md) · [Architecture](docs/ARCHITECTURE.md) ·
+[Security model](docs/SECURITY.md) · [Herdr integration](docs/HERDR.md) (planned) ·
+[Agent instructions](AGENTS.md)
 
-Do not commit runtime databases, credentials, or research materials. No
+Do not commit runtime databases, credentials or research materials. No
 affiliation with Herdr or any model provider is implied.
 
 ## License

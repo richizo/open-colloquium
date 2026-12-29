@@ -19,6 +19,37 @@ flowchart TD
     R --> F[Auditable synthesis]
 ```
 
+## Overview
+
+The target architecture keeps orchestration, identity mapping, and persistence
+under coordinator control. Herdr provides the terminal workspace; provider
+adapters connect authenticated agent sessions without requiring a separate web UI.
+
+```mermaid
+flowchart TD
+    U[Human director] <--> H[Herdr terminal workspace]
+    H <--> C[Open Colloquium - Rust coordinator]
+    C <--> A[Provider adapters]
+    A <--> O[OpenAI Codex]
+    A <--> N[Anthropic Claude Code]
+    A <--> G[Google Antigravity]
+    C --> W[Serialized database writes]
+    W --> S[(SQLite state and identity map)]
+    S --> C
+    C <--> F[Controlled filesystem artifact store]
+    C --> B[Blind review packet builder]
+    B --> A
+```
+
+The coordinator is the sole owner of the identity map. Agents receive only
+phase-specific inputs and approved artifacts, not direct database access.
+SQLite stores the event log, the only source of protocol state. The artifact
+store next to it holds drafts and reviews. The hash chain detects corruption and
+naive edits (every read checks it), but not someone with write access who
+rewrites the whole chain or removes its newest events. Agents started by `run`
+are confined by the kernel; agents that you run by hand are not. Backups and
+encryption are hardening goals, not guarantees.
+
 ## Modules
 
 - protocol: events, replay and decisions; no I/O
