@@ -3,8 +3,9 @@
 use crate::{
     adapters::{
         cli::{diagnose, private_home, provider, CliSpec, Diagnosis, SPECS},
-        FakeBehavior, FakeProvider, Provider,
+        sandbox, FakeBehavior, FakeProvider, Provider,
     },
+    coordinator::sanitize,
     protocol::{AGENTS, MAX_ATTEMPTS},
 };
 use anyhow::{Context, Result};
@@ -44,6 +45,47 @@ pub fn diagnose_all() -> Result<Vec<Diagnosis>> {
         Ok(diagnose(spec, &path, &home))
     };
     SPECS.iter().map(diagnose).collect()
+}
+
+/// Paths come from the environment and could rewrite what the terminal shows.
+pub fn one_line(text: &str) -> String {
+    sanitize(text).replace(['\n', '\t'], " ")
+}
+
+/// Whether the sandbox works here.
+pub fn sandbox_text() -> String {
+    match sandbox::supported() {
+        Ok(()) => "Sandbox: available".into(),
+        Err(error) => format!("Sandbox: unavailable: {error:#}"),
+    }
+}
+
+/// What `doctor` says about one CLI, after an empty line.
+pub fn diagnosis_text(diagnosis: &Diagnosis) -> String {
+    let verified = diagnosis.verified_version;
+    let binary = diagnosis.binary.as_ref();
+    let binary = binary.map_or("not found".into(), |path| {
+        one_line(&path.display().to_string())
+    });
+    let version = match &diagnosis.version {
+        Some(version) if diagnosis.is_verified_version() => format!("{version} (verified)"),
+        Some(version) => format!("{version} (not verified; the verified version is {verified})"),
+        None => format!("unknown (the verified version is {verified})"),
+    };
+    let login = match diagnosis.subscription_login {
+        true => "subscription",
+        false => "not confirmed",
+    };
+    let status = match &diagnosis.problem {
+        Some(problem) => &one_line(problem),
+        None if diagnosis.is_verified_version() => "ready",
+        None => "not usable by default: the version is not verified",
+    };
+    format!(
+        "\n{}\n  binary: {binary}\n  version: {version}\n  private home: {}\n  login: {login}\n  status: {status}",
+        diagnosis.agent,
+        one_line(&diagnosis.home.display().to_string())
+    )
 }
 
 /// The providers of a fake project, or the CLIs that are usable right now together with the reason

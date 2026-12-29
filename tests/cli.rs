@@ -586,3 +586,144 @@ fn private_homes_behind_a_link_are_protected_before_they_exist() {
     let (success, _, stderr) = lab_run(&lab, &["init", "What?"]);
     assert!(success, "{stderr}");
 }
+
+#[test]
+fn no_subcommand_without_terminal_prints_help() {
+    let dir = workspace();
+    for args in [&[][..], &["--timeout", "5"], &["--db", "x.sqlite"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_open-colloquium"))
+            .current_dir(&dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("Usage:"), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[test]
+fn run_flags_before_a_subcommand_are_refused() {
+    let dir = workspace();
+    for flags in [&["--timeout", "5"][..], &["--allow-unverified-version"]] {
+        let (success, _, stderr) = cli(&dir, &[flags, &["init", "What?"]].concat());
+        assert!(!success && stderr.contains("go after `run`"), "{stderr}");
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+/// Starts the terminal interface on a new terminal and returns the other end of that terminal.
+#[cfg(target_os = "linux")]
+fn on_terminal(dir: &Path) -> (fs::File, std::process::Child) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (0, 0);
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: all pointers are valid or null, and both descriptors are owned only below.
+    let (master, slave) = unsafe {
+        let null = std::ptr::null_mut();
+        let opened = libc::openpty(&mut master, &mut slave, null, null.cast(), &size);
+        assert_eq!(opened, 0);
+        // Held by a child, it would keep the terminal open.
+        assert_eq!(libc::ioctl(master, libc::FIOCLEX), 0);
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let child = Command::new(env!("CARGO_BIN_EXE_open-colloquium"))
+        .current_dir(dir)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    (master.into(), child)
+}
+
+/// Runs the terminal interface, calls `act` once it is drawn and returns what it wrote.
+#[cfg(target_os = "linux")]
+fn session(dir: &Path, act: impl Fn(&mut fs::File, u32)) -> String {
+    use std::{io::Read, sync::mpsc};
+    let (mut keys, mut child) = on_terminal(dir);
+    let mut screen = keys.try_clone().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        // Reading fails once the program has closed the terminal.
+        while let Ok(count @ 1..) = screen.read(&mut bytes) {
+            let _ = sender.send(bytes[..count].to_vec());
+        }
+    });
+    let mut written = Vec::new();
+    let started = Instant::now();
+    let mut acted = false;
+    while let Some(left) = Duration::from_secs(20).checked_sub(started.elapsed()) {
+        match receiver.recv_timeout(left) {
+            Ok(bytes) => written.extend(bytes),
+            Err(_) => break,
+        }
+        if !acted && String::from_utf8_lossy(&written).contains("/help") {
+            acted = true;
+            act(&mut keys, child.id());
+        }
+    }
+    if started.elapsed() >= Duration::from_secs(20) {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    let written = String::from_utf8_lossy(&written).into_owned();
+    assert!(status.success(), "{status}: {written:?}");
+    written
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_is_restored_and_nothing_is_written() {
+    use std::io::Write;
+    let dir = workspace();
+    let quit = |keys: &mut fs::File, _: u32| keys.write_all(b"/quit\r").unwrap();
+    let interrupt = |keys: &mut fs::File, _: u32| keys.write_all(b"\x03").unwrap();
+    let terminate = |_: &mut fs::File, pid: u32| {
+        // SAFETY: the child is not reaped yet, so the PID is still its own.
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    };
+    for act in [&quit as &dyn Fn(&mut fs::File, u32), &interrupt, &terminate] {
+        let written = session(&dir, act);
+        for (on, off) in [
+            ("\x1b[?1049h", "\x1b[?1049l"),
+            ("\x1b[?2004h", "\x1b[?2004l"),
+        ] {
+            assert!(written.contains(on), "{written:?}");
+            assert!(written.rfind(off) > written.rfind(on), "{written:?}");
+        }
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_the_terminal_ends_the_program() {
+    use std::io::Read;
+    let (mut screen, mut child) = on_terminal(&workspace());
+    let mut written = Vec::new();
+    while !String::from_utf8_lossy(&written).contains("/help") {
+        let mut bytes = [0; 4096];
+        let count = screen.read(&mut bytes).unwrap();
+        written.extend(&bytes[..count]);
+    }
+    drop(screen);
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(10) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("still running without a terminal");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}

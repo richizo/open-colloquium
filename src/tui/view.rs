@@ -41,7 +41,10 @@ pub(super) fn layout(app: &App, width: usize, height: usize) -> Layout {
         let short = app.short_prompt().unwrap_or_default();
         question = wrap(&clean(&short), width);
     }
-    let status = app.status.as_ref().map_or_else(Vec::new, status_rows);
+    let status = app
+        .status
+        .as_ref()
+        .map_or_else(Vec::new, |status| status_rows(status, &app.manual));
 
     // On a small screen the parts that are listed first win.
     let mut free = height;
@@ -150,11 +153,11 @@ fn header(app: &App, width: usize) -> Line<'static> {
     ])
 }
 
-fn status_rows(status: &Status) -> Vec<String> {
+fn status_rows(status: &Status, manual: &[String]) -> Vec<String> {
     let mut rows: Vec<String> = status
         .agents
         .iter()
-        .map(|agent| agent_row(agent, status.fake))
+        .map(|agent| agent_row(agent, status.fake, manual))
         .collect();
     rows.push(match status.synthesis_ready {
         true => "Synthesis packet: ready".into(),
@@ -163,12 +166,12 @@ fn status_rows(status: &Status) -> Vec<String> {
     rows
 }
 
-fn agent_row(agent: &AgentStatus, fake: bool) -> String {
-    // An agent without a driver waits for the owner, not for a run.
-    let manual = !fake
-        && SPECS
-            .iter()
-            .any(|spec| spec.agent == agent.agent && spec.disabled.is_some());
+fn agent_row(agent: &AgentStatus, fake: bool, manual: &[String]) -> String {
+    // An agent without a driver, or whose CLI the last run could not use, waits for the owner.
+    let disabled = SPECS
+        .iter()
+        .any(|spec| spec.agent == agent.agent && spec.disabled.is_some());
+    let manual = !fake && (disabled || manual.iter().any(|name| name == agent.agent));
     let word = |slot| match slot {
         Slot::Open if manual => "manual",
         Slot::Open => "waiting",
@@ -469,6 +472,18 @@ mod tests {
         status.fake = true;
         let rows = screen(&with_status(status), 80, 24);
         assert!(row(&rows, "antigravity").contains("draft: waiting"));
+    }
+
+    #[test]
+    fn an_agent_without_a_provider_is_manual() {
+        let mut app = with_status(status("Why?"));
+        app.manual = vec!["codex".into(), "claude".into()];
+        let rows = screen(&app, 80, 24);
+        assert!(row(&rows, "codex").contains("draft: running"));
+        assert!(row(&rows, "codex").contains("reviews 0/2: manual"));
+        assert!(row(&rows, "claude").contains("reviews 1/2: failed, done"));
+        app.status.as_mut().unwrap().fake = true;
+        assert!(row(&screen(&app, 80, 24), "codex").contains("reviews 0/2: waiting"));
     }
 
     #[test]

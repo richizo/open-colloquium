@@ -54,6 +54,8 @@ pub enum Msg {
         calls: usize,
         open: usize,
         skipped: Vec<String>,
+        /// The agents without a provider in this run.
+        manual: Vec<String>,
     },
     Started {
         agent: String,
@@ -122,6 +124,8 @@ pub struct App {
     /// The job that is running now.
     pub running: Option<(String, Phase)>,
     pub picker: Option<Picker>,
+    /// The agents that the last run of a real project had no provider for.
+    pub manual: Vec<String>,
     quit_after_run: bool,
     /// The worker is a doctor check.
     doctor: bool,
@@ -315,7 +319,14 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
             calls,
             open,
             skipped,
-        } => return planned(app, calls, open, &skipped),
+            manual,
+        } => {
+            // A fake run says nothing about the installed CLIs.
+            if app.status.as_ref().is_some_and(|status| !status.fake) {
+                app.manual = manual;
+            }
+            return planned(app, calls, open, &skipped);
+        }
         // One that arrives after the end of its run would mark a job as running for good.
         Msg::Started { .. } if app.idle() => {}
         Msg::Started { agent, phase } => {
@@ -689,6 +700,7 @@ mod tests {
                 calls,
                 open: 9,
                 skipped,
+                manual: vec!["antigravity".into()],
             },
         )
     }
@@ -823,6 +835,24 @@ mod tests {
         let mut app = open();
         update(&mut app, Msg::Paste("a\r\nb\tc\x1b\u{202e}".into()));
         assert_eq!(app.input, "a  b c");
+    }
+
+    #[test]
+    fn a_plan_says_which_agents_are_manual() {
+        let mut app = confirming();
+        assert_eq!(app.manual, ["antigravity"]);
+        let plan = || Msg::Planned {
+            calls: 0,
+            open: 9,
+            skipped: Vec::new(),
+            manual: Vec::new(),
+        };
+        app.status.as_mut().unwrap().fake = true;
+        update(&mut app, plan());
+        assert_eq!(app.manual, ["antigravity"]);
+        app.status.as_mut().unwrap().fake = false;
+        update(&mut app, plan());
+        assert!(app.manual.is_empty());
     }
 
     #[test]
