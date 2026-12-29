@@ -272,12 +272,15 @@ pub struct ProjectSummary {
     pub cancelled: bool,
     pub drafts: usize,
     pub reviews: usize,
+    /// Why the project cannot be read. The other fields are then empty, except `id`.
+    pub error: Option<String>,
 }
 
 /// Where one draft or review stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Slot {
     Open,
+    /// A job left by a dead process also shows this until the next `lock_run`.
     Running,
     Failed,
     Exhausted,
@@ -432,22 +435,37 @@ impl Coordinator {
         Ok(project)
     }
 
-    /// Newest first.
+    /// Newest first. A project that cannot be read is listed with its error.
     pub fn projects(&self) -> Result<Vec<ProjectSummary>> {
         let ids = self.store.projects()?.into_iter();
-        ids.filter(|id| check_project(id).is_ok())
-            .map(|id| {
-                let state = self.state(&id)?;
-                Ok(ProjectSummary {
-                    id,
-                    question: state.question,
-                    fake: state.fake,
-                    cancelled: state.cancelled,
-                    drafts: state.drafts.len(),
-                    reviews: state.reviews.len(),
-                })
-            })
-            .collect()
+        Ok(ids
+            .filter(|id| check_project(id).is_ok())
+            .map(|id| self.summary(id))
+            .collect())
+    }
+
+    fn summary(&self, id: String) -> ProjectSummary {
+        match self.state(&id) {
+            Ok(state) => ProjectSummary {
+                id,
+                question: state.question,
+                fake: state.fake,
+                cancelled: state.cancelled,
+                drafts: state.drafts.len(),
+                reviews: state.reviews.len(),
+                error: None,
+            },
+            // Only the outermost message: a parser's cause can quote the damaged event.
+            Err(error) => ProjectSummary {
+                id,
+                question: String::new(),
+                fake: false,
+                cancelled: false,
+                drafts: 0,
+                reviews: 0,
+                error: Some(category(&failure(&error.to_string()))),
+            },
+        }
     }
 
     pub fn status(&self, project: &str) -> Result<Status> {
@@ -987,6 +1005,7 @@ mod tests {
                     cancelled: true,
                     drafts: 0,
                     reviews: 0,
+                    error: None,
                 },
                 ProjectSummary {
                     id: older,
@@ -995,9 +1014,56 @@ mod tests {
                     cancelled: false,
                     drafts: 3,
                     reviews: 0,
+                    error: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn projects_lists_a_damaged_project_with_its_error() {
+        let (c, db) = coordinator();
+        let damaged = drafted(&c);
+        let healthy = c.init("Healthy", false).unwrap();
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch("DROP TRIGGER events_no_update;").unwrap();
+        raw.execute(
+            "UPDATE events SET actor='someone' WHERE project_id=?1 AND seq=2",
+            [&damaged],
+        )
+        .unwrap();
+
+        let listed = c.projects().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!((&listed[0].id, &listed[0].error), (&healthy, &None));
+        assert_eq!(listed[0].question, "Healthy");
+        assert_eq!(
+            listed[1],
+            ProjectSummary {
+                id: damaged,
+                question: String::new(),
+                fake: false,
+                cancelled: false,
+                drafts: 0,
+                reviews: 0,
+                error: Some("Hash chain broken at seq 2".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn status_shows_a_failed_review() {
+        let (c, _) = coordinator();
+        let p = drafted(&c);
+        let target = c.review_targets(&p, "claude").unwrap().remove(0).alias;
+        let job = JobKey {
+            phase: Phase::Review,
+            agent: "claude".into(),
+            target: Some(target),
+        };
+        fail_once(&c, &p, &job);
+        let status = c.status(&p).unwrap();
+        assert_eq!(slots(&status, "claude").1, [Slot::Open, Slot::Failed]);
     }
 
     #[test]
