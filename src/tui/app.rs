@@ -75,10 +75,11 @@ pub struct PasteArea {
 /// become a research question or join one.
 #[derive(Clone, Copy, Debug)]
 enum Answered {
-    /// Letters are dropped until Enter, Esc or `/`.
-    No,
+    /// Letters are dropped until Enter, Esc or `/`. `typing` is set once there was more than the
+    /// answer itself.
+    No { typing: bool },
     /// The input line had this many bytes. What follows may be a new question, so it is kept, but
-    /// a single word is not sent.
+    /// neither a single word nor the rest of a "yes ..." is sent.
     Yes(usize),
 }
 
@@ -315,7 +316,7 @@ impl App {
 
     /// Whether letters are dropped because they may belong to a refusal such as "no".
     pub fn ignores_letters(&self) -> bool {
-        matches!(self.answered, Some(Answered::No))
+        matches!(self.answered, Some(Answered::No { .. }))
     }
 
     fn readable(&self) -> bool {
@@ -550,7 +551,10 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
                 app.answered = Some(Answered::Yes(app.input.len()));
                 app.overlay = None;
             }
-            KeyCode::Char(_) if !modified => app.answered = Some(Answered::No),
+            KeyCode::Char(c) if !modified => {
+                let typing = !matches!(c, 'n' | 'N' | 'Y');
+                app.answered = Some(Answered::No { typing });
+            }
             _ => {}
         }
     }
@@ -596,7 +600,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     if app.ignores_letters() {
         match key.code {
             KeyCode::Char('/') if !modified => app.start_command(),
-            KeyCode::Char(_) if !modified => {}
+            KeyCode::Char(_) if !modified => app.answered = Some(Answered::No { typing: true }),
             KeyCode::Enter | KeyCode::Esc => app.answered = None,
             _ => return other_key(app, key, modified),
         }
@@ -762,7 +766,12 @@ fn paste(app: &mut App, text: &str) {
 }
 
 fn enter(app: &mut App) -> Vec<Effect> {
-    let rest = rest_of_yes(app).filter(|rest| !rest.contains(char::is_whitespace));
+    let answer = |rest: &&str| {
+        let word = rest.split(|c: char| !c.is_alphabetic()).next();
+        !rest.contains(char::is_whitespace)
+            || word.is_some_and(|word| word.eq_ignore_ascii_case("es"))
+    };
+    let rest = rest_of_yes(app).filter(answer);
     let rest = rest.map(str::to_owned);
     if let (Some(Answered::Yes(before)), Some(rest)) = (app.answered.take(), rest) {
         app.input.truncate(before);
@@ -995,7 +1004,8 @@ fn planned(app: &mut App, calls: usize, open: usize, skipped: &[String]) -> Vec<
         app.log(format!("Not used: {reason}"));
     }
     // The next key of a line being typed could be a `y`.
-    if calls > 0 && !app.input.is_empty() {
+    let typing = matches!(app.answered, Some(Answered::No { typing: true }));
+    if calls > 0 && (typing || !app.input.is_empty()) {
         app.state = RunState::Stopping;
         app.log("The run was not started: you were typing. Enter /run again");
         return vec![Effect::Confirm(false)];
@@ -1301,6 +1311,9 @@ mod tests {
             "yeah",
             "nope",
             "no thanks",
+            "yes please",
+            "yes, do it",
+            "yES please",
             "maybe",
         ] {
             for at_once in [false, true] {
@@ -1891,6 +1904,34 @@ mod tests {
         enter(&mut app, "/run");
         press(&mut app, KeyCode::Char('w'));
         assert_eq!(planned(&mut app, 0), [Effect::Confirm(true)]);
+    }
+
+    #[test]
+    fn a_plan_arriving_in_the_middle_of_an_answer_is_refused() {
+        let answered = |word: &str| {
+            let mut app = open();
+            enter(&mut app, "/run");
+            enter(&mut app, "/stop");
+            for c in word.chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            app
+        };
+        for word in ["not yet", "no", "w"] {
+            let mut app = answered(word);
+            assert_eq!(planned(&mut app, 4), [Effect::Confirm(false)], "{word}");
+            assert!(logged(&app, "/run again"));
+            assert_eq!(press(&mut app, KeyCode::Char('y')), []);
+            assert_eq!(app.state, RunState::Stopping);
+        }
+        // Neither a whole answer nor a finished line is typing.
+        let mut finished = answered("not yet");
+        press(&mut finished, KeyCode::Enter);
+        for mut app in [answered("n"), answered("N"), finished] {
+            assert_eq!(planned(&mut app, 4), []);
+            assert_eq!(app.state, RunState::Confirming { calls: 4 });
+        }
+        assert_eq!(planned(&mut answered("not"), 0), [Effect::Confirm(true)]);
     }
 
     #[test]

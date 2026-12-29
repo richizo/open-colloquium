@@ -122,7 +122,8 @@ impl Frame {
 }
 
 /// Strips terminal escapes, bidi controls and tag characters, which would let participant
-/// text rewrite, or hide text from, what the reader of a packet or terminal sees.
+/// text rewrite what the reader of a packet or terminal sees. Other invisible characters, such
+/// as zero-width spaces, stay.
 pub fn sanitize(body: &str) -> String {
     body.chars()
         .filter(|&c| {
