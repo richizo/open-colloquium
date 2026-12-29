@@ -13,7 +13,7 @@ use crate::store::{private_file, EventStore};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{absolute, Component, Path, PathBuf};
-use std::{fs::File, thread, time::Duration};
+use std::{fmt, fs::File, thread, time::Duration};
 use uuid::Uuid;
 
 /// Actor recorded for actions taken by the human through the CLI.
@@ -67,8 +67,29 @@ pub struct RunReport {
     pub missing: Vec<String>,
     /// Open jobs of the current phase that no run will start again.
     pub exhausted: Vec<String>,
-    /// Agent, phase and destinations of each job that asked for a host it may not reach.
-    pub refused: Vec<String>,
+    pub refused: Vec<Refusal>,
+}
+
+/// A job that asked for hosts it may not reach. The agent chooses the names, so they can carry an
+/// alias.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub agent: String,
+    pub phase: Phase,
+    /// The first of them, each in one clean word.
+    pub hosts: Vec<String>,
+    pub count: usize,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let more = match self.count > self.hosts.len() {
+            true => " and more, see the event log",
+            false => "",
+        };
+        let (phase, hosts) = (phase_name(self.phase), self.hosts.join(", "));
+        write!(f, "{} {phase}: {hosts}{more}", self.agent)
+    }
 }
 
 /// The right to run one project. Only one run per database can be active.
@@ -207,6 +228,11 @@ fn exhausted_jobs(state: &State) -> Vec<String> {
         .collect()
 }
 
+fn research_prompt(question: &str) -> String {
+    let instructions = include_str!("../prompts/research.md");
+    format!("{instructions}\n\nQuestion: {question}\n")
+}
+
 fn attempts(state: &State, job: &JobKey) -> u32 {
     state.jobs.get(job).map_or(0, |job| job.attempts)
 }
@@ -231,15 +257,14 @@ fn clean_egress(egress: Egress) -> Egress {
     }
 }
 
-fn refused_line(job: &JobKey, egress: &Egress) -> Option<String> {
+fn refusal(job: &JobKey, egress: &Egress) -> Option<Refusal> {
     let shown = egress.refused.iter().take(MAX_REFUSED_SHOWN);
-    let shown: Vec<_> = shown.map(String::as_str).collect();
-    let more = match egress.refused.len() - shown.len() {
-        0 => "",
-        _ => " and more, see the event log",
-    };
-    let (agent, phase) = (&job.agent, phase_name(job.phase));
-    (!shown.is_empty()).then(|| format!("{agent} {phase}: {}{more}", shown.join(", ")))
+    (!egress.refused.is_empty()).then(|| Refusal {
+        agent: job.agent.clone(),
+        phase: job.phase,
+        hosts: shown.cloned().collect(),
+        count: egress.refused.len() + egress.omitted,
+    })
 }
 
 /// A failure as it enters the log.
@@ -381,15 +406,21 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 /// Refuses a database that an agent could read, or that emptying a private home would delete.
 /// Nothing is created.
 pub fn check_location(db: &Path) -> Result<()> {
+    let paths = [db.to_path_buf(), artifacts_of(db)];
+    check_private(&paths, "use another --db path")
+}
+
+/// Refuses paths that agents could read or change. The error ends with `advice`.
+pub(crate) fn check_private(paths: &[PathBuf], advice: &str) -> Result<()> {
     // They may not exist yet, but a CLI could use them later.
     let open = open_to_agents();
     let open = open.iter().map(|path| resolve(path));
     let open = open.collect::<Result<Vec<_>>>()?;
-    for path in [db.to_path_buf(), artifacts_of(db)] {
-        let real = resolve(&path)?;
+    for path in paths {
+        let real = resolve(path)?;
         if let Some(open) = open.iter().find(|open| real.starts_with(open)) {
             bail!(
-                "{} is inside {}, which agents can read or change; use another --db path",
+                "{} is inside {}, which agents can read or change; {advice}",
                 path.display(),
                 open.display()
             );
@@ -481,6 +512,11 @@ impl Coordinator {
 
     pub fn question(&self, project: &str) -> Result<String> {
         Ok(self.state(project)?.question)
+    }
+
+    /// What each agent is asked to answer with its draft.
+    pub fn research_prompt(&self, project: &str) -> Result<String> {
+        Ok(research_prompt(&self.question(project)?))
     }
 
     pub fn submit(&self, project: &str, agent: &str, body: &str) -> Result<()> {
@@ -751,7 +787,7 @@ impl Coordinator {
             });
             let (outcome, egress) = self.call(project, provider, &request, options)?;
             let egress = egress.map(clean_egress);
-            let refused = egress.as_ref().and_then(|e| refused_line(&job, e));
+            let refused = egress.as_ref().and_then(|e| refusal(&job, e));
             report.refused.extend(refused);
             let limit = provider
                 .capabilities()
@@ -802,8 +838,7 @@ impl Coordinator {
     fn prompt(&self, project: &str, state: &State, job: &JobKey) -> Result<String> {
         let question = &state.question;
         let Some(target) = &job.target else {
-            let instructions = include_str!("../prompts/research.md");
-            return Ok(format!("{instructions}\n\nQuestion: {question}\n"));
+            return Ok(research_prompt(question));
         };
         let draft = state
             .drafts
@@ -1409,11 +1444,11 @@ mod tests {
             target: Some("alias".into()),
         };
         assert_eq!(
-            refused_line(&job, &egress).unwrap(),
+            refusal(&job, &egress).unwrap().to_string(),
             "codex review: h0.example:80, h1.example:80, h2.example:80, h3.example:80, \
              h4.example:80 and more, see the event log"
         );
-        assert_eq!(refused_line(&job, &Egress::default()), None);
+        assert_eq!(refusal(&job, &Egress::default()), None);
     }
 
     #[test]

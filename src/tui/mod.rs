@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod command;
+pub mod document;
 pub mod view;
 
 use crate::{
@@ -10,18 +11,21 @@ use crate::{
         CancelToken,
     },
     coordinator::{
-        check_location, phase_name, Coordinator, RunEvent, RunOptions, RunReport, Slot, Status,
+        check_location, phase_name, sanitize, Coordinator, RunEvent, RunOptions, RunReport, Slot,
+        Status,
     },
     protocol::{Phase, AGENTS},
     session::{
-        diagnose_all, diagnosis_text, providers, sandbox_text, timeout_and_attempts, Providers,
-        Settings,
+        diagnose_all, diagnosis_text, providers, read_input, sandbox_text, timeout_and_attempts,
+        Providers, Settings,
     },
 };
 use anyhow::{bail, ensure, Context, Result};
-use app::{update, App, Effect, Msg, RunState};
+use app::{update, App, Effect, Msg, Question, RunState};
+use document::save;
 use ratatui::{
     crossterm::{
+        clipboard::CopyToClipboard,
         event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode},
         execute,
     },
@@ -29,9 +33,10 @@ use ratatui::{
 };
 use std::{
     collections::VecDeque,
-    io::{self, stdout},
+    fs,
+    io::{self, stdout, Write},
     panic,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
         Arc,
@@ -128,7 +133,7 @@ impl<F: FnMut(Duration) -> io::Result<Option<Event>>> Next for F {}
 struct Runtime {
     app: App,
     executor: Executor,
-    /// The run confirmation is open but not drawn yet.
+    /// A yes-or-no question is open but not drawn yet. Until then no key approves it.
     unseen: bool,
     signalled: bool,
 }
@@ -170,7 +175,10 @@ impl Runtime {
         // The answers come before the next key, which may be about the project just opened.
         let mut waiting = VecDeque::from([msg]);
         while let Some(msg) = waiting.pop_front() {
+            let before = self.asked();
             let effects = update(&mut self.app, msg);
+            let asked = self.asked();
+            self.unseen |= asked.is_some() && asked != before;
             if effects.contains(&Effect::Quit) {
                 return true;
             }
@@ -179,7 +187,25 @@ impl Runtime {
         false
     }
 
+    /// The open yes-or-no question.
+    fn asked(&self) -> Option<(RunState, Option<Question>)> {
+        let App {
+            state, question, ..
+        } = self.app;
+        let confirming = matches!(state, RunState::Confirming { .. });
+        (confirming || question.is_some()).then_some((state, question))
+    }
+
+    /// Whether this key would approve the open question.
+    fn approves(&self, event: &Event) -> bool {
+        let yes = matches!(event, Event::Key(key) if key.code == KeyCode::Char('y'));
+        yes && self.asked().is_some()
+    }
+
     fn input(&mut self, event: Event) -> bool {
+        if self.unseen && self.approves(&event) {
+            return false;
+        }
         self.handle(match event {
             Event::Key(key) => Msg::Key(key),
             Event::Paste(text) => Msg::Paste(text),
@@ -210,21 +236,19 @@ impl Runtime {
             if self.handle(msg) {
                 return Ok(true);
             }
-            self.unseen |= planned && matches!(self.app.state, RunState::Confirming { .. });
         }
         Ok(false)
     }
 
-    /// Right after the question was first drawn, drops each `y` typed before it could be read. Any
-    /// other key only refuses, so it counts.
+    /// Right after a question was first drawn, drops each `y` typed before it could be read. Any
+    /// other key only refuses, so it counts. It may open another question, which is then unseen.
     fn discard_approval(&mut self, next: &mut impl Next) -> Result<bool> {
         if !std::mem::take(&mut self.unseen) {
             return Ok(false);
         }
         let drawn = Instant::now();
         while let Some(event) = next(UNREAD.saturating_sub(drawn.elapsed()))? {
-            let approval = matches!(&event, Event::Key(key) if key.code == KeyCode::Char('y'));
-            if !approval && self.input(event) {
+            if !self.approves(&event) && self.input(event) {
                 return Ok(true);
             }
         }
@@ -248,6 +272,14 @@ struct Executor {
     coordinator: Option<Coordinator>,
     /// The open project.
     project: Option<String>,
+    /// The kind and the clean text of the document that was shown last.
+    document: Option<(&'static str, String)>,
+    /// Where documents are saved.
+    runs: PathBuf,
+    /// The files saved in this session.
+    saved: Vec<PathBuf>,
+    /// Receives the escape sequence that copies a document.
+    terminal: Box<dyn Write>,
     answers: Vec<Msg>,
     worker: Option<Worker>,
     sender: Sender<Msg>,
@@ -263,6 +295,10 @@ impl Executor {
             doctor,
             coordinator: None,
             project: None,
+            document: None,
+            runs: "runs".into(),
+            saved: Vec::new(),
+            terminal: Box::new(stdout()),
             answers: Vec::new(),
             worker: None,
             sender,
@@ -275,13 +311,13 @@ impl Executor {
         for effect in effects {
             let busy = matches!(
                 effect,
-                Effect::Create { .. } | Effect::StartRun | Effect::Doctor
+                Effect::Create { .. } | Effect::StartRun | Effect::DeleteSaved | Effect::Doctor
             );
             if let Err(error) = self.perform(effect) {
                 self.answers.push(Msg::Log(reason(&error)));
                 if busy {
                     self.answers.push(Msg::RunEnded { lines: Vec::new() });
-                    // The effects that follow are for the project that was not created.
+                    // The effects that follow need the created project, or the files gone.
                     break;
                 }
             }
@@ -312,6 +348,88 @@ impl Executor {
                 Some(project) => self.open(project),
                 None => Ok(()),
             },
+            Effect::ShowStatus => {
+                let project = self.open_project()?;
+                let status = self.coordinator()?.status(&project)?;
+                let lines = open_work(&status).into_iter().map(Msg::Log);
+                self.answers.extend(lines);
+                self.answers.push(Msg::Refreshed(status));
+                Ok(())
+            }
+            Effect::ShowPrompt => {
+                let project = self.open_project()?;
+                let body = self.coordinator()?.research_prompt(&project)?;
+                self.show("prompt", "Research prompt".into(), &body);
+                Ok(())
+            }
+            Effect::ShowPacket(agent) => {
+                let project = self.open_project()?;
+                let body = self.coordinator()?.review_packet(&project, &agent)?;
+                self.show("packet", format!("Review packet for {agent}"), &body);
+                Ok(())
+            }
+            Effect::ShowSynthesis => {
+                let project = self.open_project()?;
+                let body = self.coordinator()?.synthesis_packet(&project)?;
+                self.show("synthesis", "Synthesis packet".into(), &body);
+                Ok(())
+            }
+            Effect::Copy => {
+                let (_, body) = self.document.as_ref().context("No document is open")?;
+                execute!(self.terminal, CopyToClipboard::to_clipboard_from(body))
+                    .context("Cannot copy")?;
+                let text = "Sent to the clipboard; if the terminal blocked it, save with s";
+                self.answers.push(Msg::Log(text.into()));
+                Ok(())
+            }
+            Effect::Save => {
+                let (kind, body) = self.document.as_ref().context("No document is open")?;
+                let path = save(&self.runs, kind, body)?;
+                self.saved.push(path.clone());
+                self.answers.push(Msg::Saved(path));
+                Ok(())
+            }
+            Effect::FindSaved => {
+                // One that cannot be checked counts as there.
+                let gone = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
+                self.saved
+                    .retain(|path| !path.symlink_metadata().is_err_and(gone));
+                self.answers.push(Msg::SavedFiles(self.saved.clone()));
+                Ok(())
+            }
+            Effect::DeleteSaved => {
+                while let Some(path) = self.saved.last() {
+                    match fs::remove_file(path) {
+                        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                            let path = path.display();
+                            return Err(error).with_context(|| format!("Cannot delete {path}"));
+                        }
+                        _ => self.saved.pop(),
+                    };
+                }
+                Ok(())
+            }
+            Effect::Submit { agent, body } => self.submit(agent, &body),
+            Effect::SubmitFile { agent, path } => {
+                // Reading a pipe could block the screen for good.
+                let file = fs::metadata(&path)
+                    .with_context(|| format!("Cannot open {}", path.display()))?
+                    .is_file();
+                ensure!(file, "{} is not a regular file", path.display());
+                self.submit(agent, &read_input(&path)?)
+            }
+            Effect::ListTargets(agent) => {
+                let project = self.open_project()?;
+                let targets = self.coordinator()?.review_targets(&project, &agent)?;
+                self.answers.push(Msg::Targets { agent, targets });
+                Ok(())
+            }
+            Effect::Review { agent, alias, body } => {
+                let project = self.open_project()?;
+                let c = self.coordinator()?;
+                c.review(&project, &agent, &alias, &body)?;
+                self.recorded(project, agent, Phase::Review)
+            }
             Effect::StartRun => {
                 let project = self.open_project()?;
                 let (settings, setup) = (self.settings.clone(), self.setup);
@@ -354,6 +472,23 @@ impl Executor {
             }
             Effect::Quit => Ok(()),
         }
+    }
+
+    fn show(&mut self, kind: &'static str, title: String, body: &str) {
+        let body = sanitize(body);
+        self.document = Some((kind, body.clone()));
+        self.answers.push(Msg::Document { title, body });
+    }
+
+    fn submit(&mut self, agent: String, body: &str) -> Result<()> {
+        let project = self.open_project()?;
+        self.coordinator()?.submit(&project, &agent, body)?;
+        self.recorded(project, agent, Phase::Draft)
+    }
+
+    fn recorded(&mut self, project: String, agent: String, phase: Phase) -> Result<()> {
+        self.answers.push(Msg::Recorded { agent, phase });
+        self.open(project)
     }
 
     fn has_database(&self) -> Result<bool> {
@@ -507,19 +642,28 @@ fn work(
 fn summary(report: &RunReport, status: &Status, stopped: bool) -> Vec<String> {
     let (succeeded, failed) = (report.succeeded, report.failed);
     let mut lines = vec![format!("Jobs: {succeeded} succeeded, {failed} failed")];
-    lines.extend(report.refused.iter().map(|job| format!("Refused: {job}")));
-    if status.synthesis_ready {
-        lines.push("All drafts and reviews are in".into());
-        return lines;
-    }
-    if status.cancelled {
-        lines.push("The project was cancelled".into());
-        return lines;
-    }
-    if stopped {
+    // Only counted: an agent could ask for a host whose name carries an alias.
+    lines.extend(report.refused.iter().map(|refusal| {
+        let (agent, phase) = (&refusal.agent, phase_name(refusal.phase));
+        let count = refusal.count;
+        format!("Refused destinations: {agent} {phase}: {count}; their names are in the event log")
+    }));
+    if stopped && !status.synthesis_ready && !status.cancelled {
         lines.push("The run was stopped".into());
     }
-    lines.extend(missing_work(status));
+    lines.extend(open_work(status));
+    lines
+}
+
+/// What is left to do, without aliases.
+fn open_work(status: &Status) -> Vec<String> {
+    if status.synthesis_ready {
+        return vec!["All drafts and reviews are in; /synthesis shows them".into()];
+    }
+    if status.cancelled {
+        return vec!["The project was cancelled".into()];
+    }
+    let mut lines = missing_work(status);
     lines.push("Add missing work with /submit or /review, or try again with /run".into());
     lines
 }
@@ -573,14 +717,17 @@ mod tests {
     use super::*;
     use crate::{
         adapters::{cli::private_home, Capabilities, Provider, ProviderError, Request},
-        coordinator::RunLock,
+        coordinator::{Refusal, RunLock},
         protocol::ProviderInfo,
         session,
         testutil::temp_dir,
-        tui::app::{Question, RunState},
     };
-    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
-    use std::path::PathBuf;
+    use ratatui::{
+        backend::TestBackend,
+        crossterm::event::{KeyEvent, KeyModifiers},
+        Terminal,
+    };
+    use std::{fs, sync::Mutex};
     use uuid::Uuid;
 
     /// Stands in for an installed CLI, which no test may start.
@@ -670,11 +817,16 @@ mod tests {
             allow_unverified_version: false,
             timeout: None,
         };
-        Runtime::new(settings, setup, |_| Ok(vec!["checked".into()]))
+        let mut tui = Runtime::new(settings, setup, |_| Ok(vec!["checked".into()]));
+        tui.executor.terminal = Box::new(io::sink());
+        tui
     }
 
     fn runtime(setup: Setup) -> Runtime {
-        runtime_at(temp_dir().join("state.sqlite"), setup)
+        let dir = temp_dir();
+        let mut tui = runtime_at(dir.join("state.sqlite"), setup);
+        tui.executor.runs = dir.join("runs");
+        tui
     }
 
     fn key(code: KeyCode) -> Event {
@@ -697,7 +849,9 @@ mod tests {
     }
 
     impl Runtime {
+        /// Types this after everything on the screen could be read.
         fn enter(&mut self, line: &str) -> bool {
+            self.discard_approval(&mut waiting(Vec::new())).unwrap();
             self.read(Duration::ZERO, &mut waiting(typed(line)))
                 .unwrap()
         }
@@ -724,6 +878,31 @@ mod tests {
             self.until(|app| matches!(app.state, RunState::Confirming { .. }));
         }
 
+        fn screen(&self) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(200, 60)).unwrap();
+            terminal.draw(|frame| view::draw(frame, &self.app)).unwrap();
+            terminal.backend().to_string()
+        }
+
+        fn paste(&mut self, text: &str) {
+            assert!(!self.input(Event::Paste(text.into())));
+        }
+
+        fn control(&mut self, c: char) {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+            assert!(!self.input(Event::Key(key)));
+        }
+
+        /// A real project whose drafts are all in.
+        fn drafted(&mut self) {
+            let c = Coordinator::open(&self.executor.settings.db).unwrap();
+            let project = c.init("Why?", false).unwrap();
+            for agent in AGENTS {
+                c.submit(&project, agent, &format!("by {agent}")).unwrap();
+            }
+            self.enter(&format!("/open {project}\n"));
+        }
+
         fn logged(&self, text: &str) -> bool {
             self.app.log.iter().any(|line| line.contains(text))
         }
@@ -741,11 +920,15 @@ mod tests {
             self.stored().lock_run(self.project()).ok()
         }
 
-        fn assert_no_alias(&self) {
+        /// Neither the log nor the status rows show the start of an alias.
+        fn assert_no_alias(&mut self) {
+            assert!(self.app.overlay.is_none());
+            let screen = self.screen();
             let c = self.stored();
             for agent in AGENTS {
                 for target in c.review_targets(self.project(), agent).unwrap() {
-                    assert!(!self.logged(&target.alias[..8]), "{:#?}", self.app.log);
+                    let start = &target.alias[..8];
+                    assert!(!self.logged(start) && !screen.contains(start), "{screen}");
                 }
             }
         }
@@ -975,7 +1158,8 @@ mod tests {
         tui.enter("/open nonsense\n");
         tui.until(|app| !app.log.is_empty());
         assert_eq!(tui.project(), project, "a failed open changes nothing");
-        tui.enter("/verify\n/cancel\ny");
+        tui.enter("/verify\n/cancel\n");
+        tui.enter("y");
         tui.until(|app| app.status.as_ref().unwrap().cancelled);
         assert!(tui.logged("Verified"));
         assert!(tui.logged("The project is cancelled for good"));
@@ -1011,5 +1195,215 @@ mod tests {
         assert_eq!(reason(&error), "Unreadable event at seq 2");
         let error = anyhow::anyhow!("denied").context("Cannot open x");
         assert_eq!(reason(&error), "Cannot open x: denied");
+    }
+
+    #[test]
+    fn full_manual_round() {
+        let mut tui = runtime(broken);
+        let c = Coordinator::open(&tui.executor.settings.db).unwrap();
+        let project = c.init("Why?", false).unwrap();
+        tui.enter(&format!("/open {project}\n/prompt\n"));
+        let screen = tui.screen();
+        assert!(screen.contains("Research prompt") && screen.contains("Question: Why?"));
+        tui.enter("/packet codex\n");
+        assert!(tui.logged("barrier is not complete"));
+        for agent in AGENTS {
+            tui.enter(&format!("/submit {agent}\n"));
+            tui.paste(&format!("Finding by {agent}\n/quit\n"));
+            tui.control('d');
+        }
+        tui.assert_no_alias();
+        for agent in AGENTS {
+            tui.enter(&format!("/packet {agent}\n"));
+            let targets = c.review_targets(&project, agent).unwrap();
+            let screen = tui.screen();
+            assert!(targets.iter().all(|target| screen.contains(&target.alias)));
+            assert!(!screen.contains(&format!("Finding by {agent}")));
+            for number in 0..2 {
+                tui.enter(&format!("/review {agent}\n"));
+                let screen = tui.screen();
+                assert!(targets.iter().all(|target| screen.contains(&target.alias)));
+                // The first open one is selected.
+                tui.enter("\n");
+                assert!(tui.screen().contains(&targets[number].alias));
+                tui.paste(&format!("Review {number} by {agent}"));
+                tui.control('d');
+                assert!(tui.logged(&format!("Recorded: {agent} review")));
+                tui.assert_no_alias();
+            }
+        }
+        assert_eq!(c.counts(&project).unwrap(), (3, 6));
+        c.verify(&project).unwrap();
+        tui.enter("/status\n");
+        assert!(tui.logged("All drafts and reviews are in"));
+        tui.assert_no_alias();
+        tui.enter("/synthesis\n");
+        let (_, body) = tui.executor.document.as_ref().unwrap();
+        for agent in AGENTS {
+            assert!(body.contains(&format!("Finding by {agent}\n/quit\n")));
+            assert!(body.contains(&format!("Review 1 by {agent}")));
+        }
+        assert!(tui.screen().contains("Synthesis packet"));
+    }
+
+    #[test]
+    fn a_refused_review_can_be_corrected() {
+        let mut tui = runtime(broken);
+        tui.drafted();
+        let targets = tui.stored().review_targets(tui.project(), "codex").unwrap();
+        tui.enter("/review codex\n");
+        tui.enter("\n");
+        tui.paste(&format!("Better than {}", targets[1].alias));
+        tui.control('d');
+        assert!(tui.logged("mentions another draft"));
+        assert!(tui.screen().contains("mentions another draft"));
+        for _ in 0..targets[1].alias.len() {
+            tui.input(key(KeyCode::Backspace));
+        }
+        tui.control('d');
+        assert_eq!(tui.stored().counts(tui.project()).unwrap(), (3, 1));
+        tui.assert_no_alias();
+    }
+
+    #[test]
+    fn files_are_submitted_within_the_limits_of_the_cli() {
+        let mut tui = runtime(broken);
+        let c = Coordinator::open(&tui.executor.settings.db).unwrap();
+        let project = c.init("Why?", false).unwrap();
+        tui.enter(&format!("/open {project}\n"));
+        let dir = tui.executor.settings.db.parent().unwrap().to_owned();
+        let (big, binary, good) = (dir.join("big"), dir.join("binary"), dir.join("my answer"));
+        fs::write(&big, "x".repeat(1_048_577)).unwrap();
+        fs::write(&binary, [0xff, 0xfe, 0]).unwrap();
+        fs::write(&good, "text\n/quit\n").unwrap();
+        for (path, message) in [
+            (&big, "larger than"),
+            (&binary, "UTF-8"),
+            (&dir, "not a regular file"),
+            (&dir.join("missing"), "Cannot open"),
+        ] {
+            tui.enter(&format!("/submit codex {}\n", path.display()));
+            assert!(tui.logged(message), "{:?}", tui.app.log);
+        }
+        assert_eq!(c.counts(&project).unwrap(), (0, 0));
+        assert!(!tui.enter(&format!("/submit codex {}\n", good.display())));
+        assert_eq!(c.counts(&project).unwrap(), (1, 0));
+        assert!(tui.logged("Recorded: codex draft"));
+    }
+
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn documents_are_copied_and_saved_without_escapes() {
+        let mut tui = runtime(broken);
+        let output = Output::default();
+        tui.executor.terminal = Box::new(output.clone());
+        let c = Coordinator::open(&tui.executor.settings.db).unwrap();
+        let project = c.init("a\x1b[2J\u{202e}b", false).unwrap();
+        tui.enter(&format!("/open {project}\n/prompt\ncs"));
+        let text = c.research_prompt(&project).unwrap();
+        let clean = text.replace(['\x1b', '\u{202e}'], "");
+        assert_ne!(clean, text);
+        let mut copy = Vec::new();
+        execute!(copy, CopyToClipboard::to_clipboard_from(&clean)).unwrap();
+        assert!(copy.starts_with(b"\x1b]52;c;"));
+        assert_eq!(*output.0.lock().unwrap(), copy);
+        assert_eq!(fs::read_to_string(&tui.executor.saved[0]).unwrap(), clean);
+        assert!(tui.logged("Saved "));
+    }
+
+    #[test]
+    fn saved_files_are_gone_before_a_run_starts() {
+        let mut tui = runtime(fakes);
+        tui.enter("/fake Why?\n");
+        tui.until_idle();
+        tui.enter("/prompt\nss");
+        let files = tui.executor.saved.clone();
+        assert_eq!(files.len(), 2);
+        fs::remove_file(&files[0]).unwrap();
+        // Keys that were waiting do not answer.
+        tui.enter("/run\ny");
+        assert_eq!(tui.app.question, Some(Question::DeleteSaved(1)));
+        assert!(files[1].exists() && tui.executor.worker.is_none());
+        tui.enter("y");
+        assert!(!files[1].exists() && tui.executor.worker.is_some());
+        tui.until_idle();
+
+        // A file that cannot be deleted keeps the run from starting.
+        tui.enter("/prompt\ns");
+        let file = tui.executor.saved[0].clone();
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        tui.enter("/run\n");
+        tui.enter("y");
+        assert!(tui.logged("Cannot delete"), "{:?}", tui.app.log);
+        assert!(tui.executor.worker.is_none());
+        assert_eq!(tui.app.state, RunState::Idle);
+        tui.enter("/run\n");
+        assert_eq!(tui.app.question, Some(Question::DeleteSaved(1)));
+    }
+
+    #[test]
+    fn waiting_keys_do_not_cancel_the_project() {
+        let mut tui = runtime(broken);
+        tui.drafted();
+        tui.enter("/cancel\ny");
+        assert_eq!(tui.app.question, Some(Question::CancelProject));
+        // Also those that arrive just after the question is drawn.
+        tui.discard_approval(&mut waiting(typed("y"))).unwrap();
+        assert_eq!(tui.app.question, Some(Question::CancelProject));
+        assert!(!tui.unseen);
+        // A question opened by the keys that are being discarded is new again.
+        tui.unseen = true;
+        let keys = typed("n/cancel\ny");
+        tui.discard_approval(&mut waiting(keys)).unwrap();
+        assert_eq!(tui.app.question, Some(Question::CancelProject));
+        assert!(tui.unseen);
+        assert!(!tui.stored().status(tui.project()).unwrap().cancelled);
+        tui.enter("y");
+        assert!(tui.stored().status(tui.project()).unwrap().cancelled);
+    }
+
+    #[test]
+    fn status_logs_missing_work_without_aliases() {
+        let mut tui = runtime(broken);
+        tui.drafted();
+        tui.enter("/status\n");
+        assert!(tui.logged("Missing: codex 2 of 2 reviews"));
+        tui.assert_no_alias();
+    }
+
+    #[test]
+    fn refused_destinations_are_only_counted() {
+        let tui = {
+            let mut tui = runtime(broken);
+            tui.drafted();
+            tui
+        };
+        let report = RunReport {
+            refused: vec![Refusal {
+                agent: "codex".into(),
+                phase: Phase::Review,
+                hosts: vec!["0a1b2c3d.example:443".into()],
+                count: 7,
+            }],
+            ..RunReport::default()
+        };
+        let status = tui.stored().status(tui.project()).unwrap();
+        let lines = summary(&report, &status, false).join("\n");
+        assert!(lines.contains("codex review: 7"), "{lines}");
+        assert!(lines.contains("event log") && !lines.contains("0a1b2c3d"));
     }
 }

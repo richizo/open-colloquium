@@ -4,8 +4,9 @@ use crate::{
     adapters::cli::SPECS,
     coordinator::{sanitize, AgentStatus, Slot, Status},
     tui::{
-        app::{project_line, App, Picker, RunState},
+        app::{project_line, App, Document, Overlay, PasteArea, Picker, RunState, Targets},
         command::matching,
+        document::Position,
     },
 };
 use ratatui::{
@@ -27,7 +28,7 @@ pub(super) struct Layout {
     status: Vec<String>,
     status_rows: usize,
     rule: usize,
-    /// The rows of the log or the project list, which is also the size of a page.
+    /// The rows of the log or of what covers it, which is also the size of a page.
     pub(super) body: usize,
     input: usize,
     hint: usize,
@@ -93,9 +94,14 @@ pub fn draw(frame: &mut Frame, app: &App) {
         put(Line::raw(truncate(line, width)), 1);
     }
     put(rule(app, width), parts.rule);
-    let mut body = match &app.picker {
-        Some(picker) => picker_rows(picker, width, parts.body),
-        None => log_rows(app, width, parts.body),
+    let mut body = match (&app.overlay, &app.picker) {
+        (
+            Some(Overlay::Document(Document { text, .. }) | Overlay::Paste(PasteArea { text, .. })),
+            _,
+        ) => text_rows(text.lines(), text.scroll, width, parts.body),
+        (Some(Overlay::Targets(list)), _) => target_rows(list, width, parts.body),
+        (None, Some(picker)) => picker_rows(picker, width, parts.body),
+        (None, None) => text_rows(&app.log, app.scroll, width, parts.body),
     };
     body.resize_with(parts.body, Line::default);
     for line in body {
@@ -195,10 +201,22 @@ fn agent_row(agent: &AgentStatus, fake: bool, manual: &[String]) -> String {
 
 /// A separator that names what is under it.
 fn rule(app: &App, width: usize) -> Line<'static> {
-    let title = match &app.picker {
-        Some(_) => "Projects",
-        None if app.scroll.is_some() => "Log, more below",
-        None => "Log",
+    let more = |title: &str, scroll: Option<Position>| match scroll {
+        Some(_) => format!("{title}, more below"),
+        None => title.to_owned(),
+    };
+    let title = match (&app.overlay, &app.picker) {
+        (Some(Overlay::Document(Document { title, text })), _) => more(title, text.scroll),
+        (Some(Overlay::Targets(list)), _) => format!("Which draft does {} review?", list.agent),
+        (Some(Overlay::Paste(PasteArea { agent, alias, text })), _) => {
+            let what = match alias {
+                Some(alias) => format!("{agent} review of draft {alias}"),
+                None => format!("{agent} draft"),
+            };
+            more(&what, text.scroll)
+        }
+        (None, Some(_)) => "Projects".into(),
+        (None, None) => more("Log", app.scroll),
     };
     let line = format!("── {title} {}", "─".repeat(width));
     Line::styled(cut(&line, width).0.to_owned(), Style::new().fg(ACCENT))
@@ -208,17 +226,22 @@ pub(super) fn log_line(line: &str, width: usize) -> Vec<String> {
     wrap(&clean(line), width)
 }
 
-/// The wrapped log, ending at the row `scroll`. Only what fits is wrapped.
-fn log_rows(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
-    let Some(last) = app.log.len().checked_sub(1) else {
+/// The wrapped lines, ending at the row `scroll`. Only what fits is wrapped.
+fn text_rows(
+    lines: &[String],
+    scroll: Option<Position>,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let Some(last) = lines.len().checked_sub(1) else {
         return Vec::new();
     };
-    let (line, row) = app.scroll.unwrap_or((last, usize::MAX));
+    let (line, row) = scroll.unwrap_or((last, usize::MAX));
     let line = line.min(last);
-    let mut first = log_line(&app.log[line], width);
+    let mut first = log_line(&lines[line], width);
     let after = first.split_off(row.saturating_add(1).min(first.len()));
     let mut rows: Vec<String> = first.into_iter().rev().collect();
-    for older in app.log[..line].iter().rev() {
+    for older in lines[..line].iter().rev() {
         if rows.len() >= height {
             break;
         }
@@ -227,7 +250,7 @@ fn log_rows(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     rows.truncate(height);
     rows.reverse();
     // Scrolled to the start, what follows fills the rest.
-    let newer = app.log[line + 1..].iter();
+    let newer = lines[line + 1..].iter();
     let mut newer = newer.flat_map(|line| log_line(line, width));
     rows.extend(after);
     while rows.len() < height {
@@ -241,15 +264,40 @@ fn log_rows(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
 }
 
 fn picker_rows(picker: &Picker, width: usize, height: usize) -> Vec<Line<'static>> {
-    let first = (picker.selected + 1).saturating_sub(height);
-    let projects = picker.projects.iter().enumerate().skip(first);
-    projects
+    let project = |index: usize| project_line(&picker.projects[index]);
+    list_rows(
+        picker.projects.len(),
+        picker.selected,
+        project,
+        width,
+        height,
+    )
+}
+
+fn target_rows(list: &Targets, width: usize, height: usize) -> Vec<Line<'static>> {
+    let target = |index: usize| {
+        let target = &list.targets[index];
+        let state = if target.done { "review is in" } else { "open" };
+        format!("Draft {}  {state}", target.alias)
+    };
+    list_rows(list.targets.len(), list.selected, target, width, height)
+}
+
+/// The part of a list around the selected entry.
+fn list_rows(
+    count: usize,
+    selected: usize,
+    entry: impl Fn(usize) -> String,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let first = (selected + 1).saturating_sub(height);
+    (first..count)
         .take(height)
-        .map(|(index, project)| {
-            let selected = index == picker.selected;
-            let mark = if selected { "> " } else { "  " };
-            let line = truncate(&format!("{mark}{}", clean(&project_line(project))), width);
-            match selected {
+        .map(|index| {
+            let mark = if index == selected { "> " } else { "  " };
+            let line = truncate(&format!("{mark}{}", clean(&entry(index))), width);
+            match index == selected {
                 true => Line::styled(line, Style::new().add_modifier(Modifier::REVERSED)),
                 false => Line::raw(line),
             }
@@ -259,9 +307,15 @@ fn picker_rows(picker: &Picker, width: usize, height: usize) -> Vec<Line<'static
 
 fn hint(app: &App, width: usize) -> Line<'static> {
     let commands = matching(&app.input).collect::<Vec<_>>().join("  ");
-    let hint = if app.input.starts_with('/') && !commands.is_empty() {
+    let hint = if let (Some(_), Some(notice)) = (&app.overlay, &app.notice) {
+        clean(notice)
+    } else if let Some(Overlay::Document(_)) = app.overlay {
+        "c copies, s saves, Esc closes, PageUp and PageDown scroll".into()
+    } else if let Some(Overlay::Paste(_)) = app.overlay {
+        "Paste the answer. Ctrl-D sends, Esc discards".into()
+    } else if app.input.starts_with('/') && !commands.is_empty() {
         format!("Tab completes: {commands}")
-    } else if app.picker.is_some() {
+    } else if app.overlay.is_some() || app.picker.is_some() {
         "Up and Down select, Enter opens, Esc closes".into()
     } else if app.scroll.is_some() {
         "PageDown shows newer lines".into()
@@ -363,7 +417,8 @@ mod tests {
     use super::*;
     use crate::{
         coordinator::{
-            AgentStatus, Coordinator, ProjectSummary, RunEvent, RunOptions, Slot, Status,
+            AgentStatus, Coordinator, ProjectSummary, ReviewTarget, RunEvent, RunOptions, Slot,
+            Status,
         },
         protocol::AGENTS,
         session::{providers, timeout_and_attempts},
@@ -686,7 +741,7 @@ mod tests {
 
     #[test]
     fn every_question_is_readable_or_cannot_be_approved() {
-        let questions: [(RunState, Option<Question>, &str); 5] = [
+        let questions: [(RunState, Option<Question>, &str); 6] = [
             (RunState::Confirming { calls: 7 }, None, "7"),
             (
                 RunState::Confirming { calls: usize::MAX },
@@ -704,6 +759,7 @@ mod tests {
                 "Stop",
             ),
             (RunState::Idle, Some(Question::CancelProject), "Cancel"),
+            (RunState::Idle, Some(Question::DeleteSaved(12)), "Delete"),
         ];
         for (state, question, needle) in questions {
             for width in [1, 5, 10, 14, 19, 20, 21, 24, 33, 40, 80] {
@@ -787,5 +843,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_document_is_drawn_clean_with_its_keys() {
+        let mut app = resized(80, 12);
+        let mut lines: Vec<String> = (0..50).map(|n| format!("row {n:02}")).collect();
+        lines[0] = "a\x1b[2J\u{202e}b\tc".into();
+        let (title, body) = ("Synthesis packet".into(), lines.join("\n"));
+        update(&mut app, Msg::Document { title, body });
+        let rows = screen(&app, 80, 12);
+        row(&rows, "── Synthesis packet, more below");
+        row(&rows, "a[2Jb c");
+        assert!(row(&rows, "c copies").contains("s saves"));
+        assert!(!rows.concat().contains(['\x1b', '\u{202e}', '\t']));
+        press(&mut app, KeyCode::PageDown);
+        assert!(!screen(&app, 80, 12).concat().contains("a[2Jb c"));
+        for _ in 0..9 {
+            press(&mut app, KeyCode::PageDown);
+        }
+        let rows = screen(&app, 80, 12);
+        row(&rows, "row 49");
+        assert!(!row(&rows, "── Synthesis packet").contains("more below"));
+        // The log is hidden, so its news are shown in place of the keys.
+        update(&mut app, Msg::Log("Finished: codex draft".into()));
+        row(&screen(&app, 80, 12), "Finished: codex draft");
+        press(&mut app, KeyCode::PageUp);
+        row(&screen(&app, 80, 12), "c copies");
+    }
+
+    #[test]
+    fn the_paste_area_shows_the_end_of_the_text() {
+        let mut app = with_status(status("Why?"));
+        update(
+            &mut app,
+            Msg::Resize {
+                width: 80,
+                height: 14,
+            },
+        );
+        let target = |alias: &str, done| ReviewTarget {
+            alias: alias.into(),
+            done,
+        };
+        let targets = vec![target("alias-one", true), target("alias-two", false)];
+        let agent = "codex".into();
+        update(&mut app, Msg::Targets { agent, targets });
+        let rows = screen(&app, 80, 14);
+        row(&rows, "Which draft does codex review?");
+        assert!(row(&rows, "alias-one").contains("review is in"));
+        assert!(row(&rows, "alias-two").starts_with("> "));
+        press(&mut app, KeyCode::Enter);
+        let text = "first\n".to_owned() + &"line\n".repeat(50) + "\x1b[2Jlast";
+        update(&mut app, Msg::Paste(text));
+        let rows = screen(&app, 80, 14);
+        assert!(row(&rows, "── ").contains("codex review of draft alias-two"));
+        row(&rows, "[2Jlast");
+        row(&rows, "Ctrl-D sends");
+        assert!(!rows.concat().contains("first"));
     }
 }

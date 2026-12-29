@@ -5,11 +5,19 @@ use crate::{
         cli::{diagnose, private_home, provider, CliSpec, Diagnosis, SPECS},
         sandbox, FakeBehavior, FakeProvider, Provider,
     },
+    artifacts::MAX_ARTIFACT_BYTES,
     coordinator::sanitize,
     protocol::{AGENTS, MAX_ATTEMPTS},
 };
-use anyhow::{Context, Result};
-use std::{collections::BTreeMap, env, path::PathBuf, time::Duration};
+use anyhow::{ensure, Context, Result};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub const DEFAULT_DB: &str = ".council/state.sqlite";
 const FAKE_TIMEOUT: u64 = 30;
@@ -86,6 +94,21 @@ pub fn diagnosis_text(diagnosis: &Diagnosis) -> String {
         diagnosis.agent,
         one_line(&diagnosis.home.display().to_string())
     )
+}
+
+/// Reads a draft or review that is as large as an artifact may be.
+pub fn read_input(path: &Path) -> Result<String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .with_context(|| format!("Cannot open {}", path.display()))?
+        .take(MAX_ARTIFACT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_ARTIFACT_BYTES,
+        "{} is larger than {MAX_ARTIFACT_BYTES} bytes",
+        path.display()
+    );
+    String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
 /// The providers of a fake project, or the CLIs that are usable right now together with the reason

@@ -637,6 +637,10 @@ fn on_terminal(dir: &Path) -> (fs::File, std::process::Child) {
     };
     let child = Command::new(env!("CARGO_BIN_EXE_open-colloquium"))
         .current_dir(dir)
+        // No installed CLI and no home of the owner can be found.
+        .env("PATH", dir.join("bin"))
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave)

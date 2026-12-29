@@ -2,14 +2,16 @@
 //! returns what the runtime has to do.
 
 use crate::{
-    coordinator::{phase_name, sanitize, ProjectSummary, Slot, Status},
+    coordinator::{phase_name, sanitize, ProjectSummary, ReviewTarget, Slot, Status},
     protocol::Phase,
     tui::{
         command::{complete, parse, Input},
-        view::{layout, log_line},
+        document::{Pager, Position, Text},
+        view::layout,
     },
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunState {
@@ -28,8 +30,50 @@ pub enum RunState {
 /// A yes-or-no question apart from the run confirmation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Question {
-    Stop { quit: bool },
+    Stop {
+        quit: bool,
+    },
     CancelProject,
+    /// How many saved files a run is waiting for.
+    DeleteSaved(usize),
+}
+
+/// What covers the log. Only here may an alias be drawn, never in the log or the status rows.
+#[derive(Debug)]
+pub enum Overlay {
+    Document(Document),
+    Targets(Targets),
+    Paste(PasteArea),
+}
+
+#[derive(Debug)]
+pub struct Document {
+    pub title: String,
+    pub text: Text,
+}
+
+/// The drafts that an agent can review.
+#[derive(Debug)]
+pub struct Targets {
+    pub agent: String,
+    pub targets: Vec<ReviewTarget>,
+    pub selected: usize,
+}
+
+/// Collects a draft, or a review of the draft `alias`. It stays open until the text is recorded, so
+/// that a refused text can be corrected.
+#[derive(Debug)]
+pub struct PasteArea {
+    pub agent: String,
+    pub alias: Option<String>,
+    pub text: Text,
+}
+
+/// A run that waits until the saved files are gone.
+#[derive(Debug)]
+enum Start {
+    Run,
+    Create { question: String, fake: bool },
 }
 
 /// The project list, open until a project is picked or Esc.
@@ -72,6 +116,25 @@ pub enum Msg {
     },
     Refreshed(Status),
     Listed(Vec<ProjectSummary>),
+    /// Show this text, which is sanitized already.
+    Document {
+        title: String,
+        body: String,
+    },
+    /// The answer to `ListTargets`.
+    Targets {
+        agent: String,
+        targets: Vec<ReviewTarget>,
+    },
+    /// The owner's draft or review is stored.
+    Recorded {
+        agent: String,
+        phase: Phase,
+    },
+    /// The document was saved here.
+    Saved(PathBuf),
+    /// The answer to `FindSaved`.
+    SavedFiles(Vec<PathBuf>),
     Log(String),
     Signal,
 }
@@ -92,6 +155,39 @@ pub enum Effect {
     ListProjects,
     /// Answer `Refreshed`, or nothing if no project is open.
     Refresh,
+    /// Answer `Refreshed` and `Log` with the missing work, without aliases.
+    ShowStatus,
+    /// These three answer `Document`, which `Copy` and `Save` are then about.
+    ShowPrompt,
+    ShowPacket(String),
+    ShowSynthesis,
+    /// Send the document to the clipboard of the terminal and answer `Log`.
+    Copy,
+    /// Save the document to a new file and answer `Saved`.
+    Save,
+    /// Answer `SavedFiles` with the files of this session that still exist.
+    FindSaved,
+    /// Delete those files. On failure, drop the effects that follow and answer `RunEnded`: no run
+    /// may start while one is left.
+    DeleteSaved,
+    /// Record a draft and answer `Recorded` and `Refreshed`.
+    Submit {
+        agent: String,
+        body: String,
+    },
+    /// The same with the text of a file.
+    SubmitFile {
+        agent: String,
+        path: PathBuf,
+    },
+    /// Answer `Targets` with the two drafts that this agent reviews.
+    ListTargets(String),
+    /// Record a review and answer `Recorded` and `Refreshed`.
+    Review {
+        agent: String,
+        alias: String,
+        body: String,
+    },
     /// Start a worker for the open project. It answers `Planned`, waits for `Confirm`, sends
     /// `Started` and `Finished` for each job and always ends with `RunEnded`.
     StartRun,
@@ -114,7 +210,7 @@ pub struct App {
     pub input: String,
     pub log: Vec<String>,
     /// The last log row shown, as a line and a row of it; `None` follows the end.
-    pub scroll: Option<(usize, usize)>,
+    pub scroll: Option<Position>,
     /// Width and height of the terminal; unknown until the first `Resize`.
     size: Option<(u16, u16)>,
     pub state: RunState,
@@ -124,9 +220,16 @@ pub struct App {
     /// The job that is running now.
     pub running: Option<(String, Phase)>,
     pub picker: Option<Picker>,
+    pub overlay: Option<Overlay>,
+    /// The last log line since the last key, shown while something covers the log.
+    pub notice: Option<String>,
     /// The agents that the last run of a real project had no provider for.
     pub manual: Vec<String>,
     quit_after_run: bool,
+    /// A file was saved and may still exist.
+    saved: bool,
+    /// Set while `FindSaved` or `Question::DeleteSaved` is not answered.
+    pending: Option<Start>,
     /// The worker is a doctor check.
     doctor: bool,
     /// A run ended in the middle of a job, so the database still says that the job runs.
@@ -147,7 +250,8 @@ Type a research question to start a project, or a command:
   /prompt, /packet <agent>, /synthesis
   /submit <agent> [file], /review <agent>
   /verify, /cancel, /doctor, /help, /quit
-Tab completes a command; PageUp and PageDown scroll.";
+Tab completes a command; PageUp and PageDown scroll.
+In a document, c copies it, s saves it and Esc closes it.";
 
 impl App {
     /// The open yes-or-no question.
@@ -157,6 +261,9 @@ impl App {
         }
         Some(match self.question? {
             Question::CancelProject => "Cancel this project for good? [y/N]".into(),
+            Question::DeleteSaved(files) => {
+                format!("Saved files: {files}. Delete them, so that the run can start? [y/N]")
+            }
             Question::Stop { quit } => {
                 let quit = if quit { " and quit" } else { "" };
                 match self.state {
@@ -177,6 +284,7 @@ impl App {
         }
         Some(match self.question? {
             Question::CancelProject => "Cancel project? [y/N]".into(),
+            Question::DeleteSaved(files) => format!("Delete {files} files? [y/N]"),
             Question::Stop { quit } => {
                 let what = if self.doctor { "Wait" } else { "Stop" };
                 let quit = if quit { " and quit" } else { "" };
@@ -190,79 +298,51 @@ impl App {
             .is_none_or(|(width, height)| width >= MIN_WIDTH && height >= MIN_HEIGHT)
     }
 
-    /// How many rows the log line takes on the screen.
-    fn rows(&self, line: usize) -> usize {
-        let width = self.size.map_or(usize::MAX, |(width, _)| width.into());
-        log_line(&self.log[line], width.max(1)).len()
-    }
-
-    /// The row that is `count` rows before this one, or the first.
-    fn back(&self, (mut line, mut row): (usize, usize), mut count: usize) -> (usize, usize) {
-        while count > row {
-            if line == 0 {
-                return (0, 0);
-            }
-            count -= row + 1;
-            line -= 1;
-            row = self.rows(line) - 1;
-        }
-        (line, row - count)
-    }
-
-    /// The row that is `count` rows after this one, if the log goes that far.
-    fn forward(
-        &self,
-        (mut line, mut row): (usize, usize),
-        mut count: usize,
-    ) -> Option<(usize, usize)> {
-        loop {
-            let left = self.rows(line) - 1 - row;
-            if count <= left {
-                return Some((line, row + count));
-            }
-            count -= left + 1;
-            line += 1;
-            row = 0;
-            if line == self.log.len() {
-                return None;
-            }
-        }
-    }
-
-    /// Moves the log view by the rows that it shows.
-    fn page(&mut self, older: bool) {
-        let Some(last) = self.log.len().checked_sub(1) else {
-            return;
-        };
-        let height = self.size.map_or(PAGE, |(width, height)| {
-            layout(self, width.into(), height.into()).body.max(1)
+    /// Moves the text on the screen by a number of rows, or by the rows that it shows.
+    fn scroll(&mut self, older: bool, rows: Option<usize>) {
+        let (width, height) = self.size.map_or((usize::MAX, PAGE), |(width, height)| {
+            let body = layout(self, width.into(), height.into()).body;
+            (width.max(1).into(), body.max(1))
         });
-        let end = (last, self.rows(last) - 1);
-        // The last row of the first page. There is none if the whole log fits.
-        let Some(top) = self.forward((0, 0), height - 1) else {
-            self.scroll = None;
-            return;
+        let (lines, scroll) = match &self.overlay {
+            Some(
+                Overlay::Document(Document { text, .. }) | Overlay::Paste(PasteArea { text, .. }),
+            ) => (text.lines(), text.scroll),
+            _ => (&self.log[..], self.scroll),
         };
-        let shown = self.scroll.map_or(end, |(line, row)| {
-            let line = line.min(last);
-            (line, row.min(self.rows(line) - 1)).max(top)
-        });
-        let next = if older {
-            Some(self.back(shown, height).max(top))
-        } else {
-            self.forward(shown, height)
+        let pager = Pager {
+            lines,
+            width,
+            height,
         };
-        self.scroll = next.filter(|&next| next < end);
+        let next = pager.moved(scroll, older, rows.unwrap_or(height));
+        match &mut self.overlay {
+            Some(
+                Overlay::Document(Document { text, .. }) | Overlay::Paste(PasteArea { text, .. }),
+            ) => {
+                text.scroll = next;
+            }
+            _ => self.scroll = next,
+        }
     }
 
     fn log(&mut self, text: impl AsRef<str>) {
         for line in text.as_ref().lines() {
             self.log.push(line.to_owned());
+            self.notice = Some(line.to_owned());
         }
     }
 
     fn idle(&self) -> bool {
         self.state == RunState::Idle
+    }
+
+    fn can_add_work(&mut self) -> bool {
+        let cancelled = self.status.as_ref().is_some_and(|status| status.cancelled);
+        if cancelled {
+            self.log("The project is cancelled");
+        }
+        !cancelled && self.has_project()
     }
 
     fn has_project(&mut self) -> bool {
@@ -367,6 +447,36 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
                 selected: 0,
             })
         }
+        Msg::Document { title, body } => {
+            app.picker = None;
+            let mut text = Text::new(&body);
+            text.scroll = Some((0, 0));
+            app.overlay = Some(Overlay::Document(Document { title, text }));
+            // Finds out whether all of it fits.
+            app.scroll(true, Some(0));
+        }
+        Msg::Targets { agent, targets } => match targets.iter().position(|target| !target.done) {
+            None => app.log(format!("Both reviews of {agent} are in already")),
+            Some(selected) => {
+                app.overlay = Some(Overlay::Targets(Targets {
+                    agent,
+                    targets,
+                    selected,
+                }))
+            }
+        },
+        Msg::Recorded { agent, phase } => {
+            app.overlay = None;
+            app.log(format!("Recorded: {agent} {}", phase_name(phase)));
+        }
+        Msg::Saved(path) => {
+            app.saved = true;
+            app.log(format!(
+                "Saved {}; delete it before the next run",
+                path.display()
+            ));
+        }
+        Msg::SavedFiles(files) => return saved_files(app, &files),
         Msg::Log(text) => app.log(text),
         Msg::Signal => return signal(app),
     }
@@ -378,6 +488,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     let modified = control || key.modifiers.contains(KeyModifiers::ALT);
     let interrupt = control && key.code == KeyCode::Char('c');
     let yes = !modified && key.code == KeyCode::Char('y');
+    app.notice = None;
 
     let confirming = matches!(app.state, RunState::Confirming { .. });
     if confirming || app.question.is_some() {
@@ -393,6 +504,8 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         match key.code {
             KeyCode::Char(c) if !modified && !matches!(c, 'y' | 'Y' | 'n' | 'N') => {
                 app.input.push(c);
+                // It would take the letters that follow as its own keys.
+                app.overlay = None;
             }
             _ => {}
         }
@@ -407,9 +520,21 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         return vec![Effect::Confirm(yes)];
     }
     if let Some(question) = app.question.take() {
+        let pending = app.pending.take();
         return match question {
             Question::Stop { quit } if yes || interrupt => stop(app, quit),
             Question::CancelProject if yes => vec![Effect::CancelProject],
+            Question::DeleteSaved(_) => match pending {
+                Some(start) if yes => {
+                    let mut effects = vec![Effect::DeleteSaved];
+                    effects.extend(begin(app, start));
+                    effects
+                }
+                _ => {
+                    app.log("The run was not started: delete or move the saved files first");
+                    Vec::new()
+                }
+            },
             _ => Vec::new(),
         };
     }
@@ -420,6 +545,15 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             _ => app.question = Some(Question::Stop { quit: false }),
         }
         return Vec::new();
+    }
+    let press = key.kind == KeyEventKind::Press;
+    match app.overlay {
+        Some(Overlay::Document(_)) => return document_key(app, key.code, modified || !press),
+        Some(Overlay::Paste(_)) => {
+            let send = control && press && key.code == KeyCode::Char('d');
+            return paste_key(app, key.code, modified, send);
+        }
+        _ => {}
     }
     match key.code {
         KeyCode::Char(c) if !modified => app.input.push(c),
@@ -433,31 +567,104 @@ fn on_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         }
         KeyCode::Enter => return enter(app),
         KeyCode::Esc => {
-            if app.picker.take().is_none() {
+            if app.picker.take().is_none() && app.overlay.take().is_none() {
                 app.input.clear();
             }
         }
-        KeyCode::Up => {
-            if let Some(picker) = &mut app.picker {
-                picker.selected = picker.selected.saturating_sub(1);
-            }
-        }
-        KeyCode::Down => {
-            if let Some(picker) = &mut app.picker {
-                picker.selected = (picker.selected + 1).min(picker.projects.len() - 1);
-            }
-        }
-        KeyCode::PageUp => app.page(true),
-        KeyCode::PageDown => app.page(false),
+        KeyCode::Up => select(app, true),
+        KeyCode::Down => select(app, false),
+        KeyCode::PageUp => app.scroll(true, None),
+        KeyCode::PageDown => app.scroll(false, None),
         _ => {}
     }
     Vec::new()
 }
 
-/// Pasted text only ever extends the input line, as one line.
+/// Moves the selection of the open list.
+fn select(app: &mut App, up: bool) {
+    let (selected, count) = match (&mut app.overlay, &mut app.picker) {
+        (Some(Overlay::Targets(list)), _) => (&mut list.selected, list.targets.len()),
+        (_, Some(picker)) => (&mut picker.selected, picker.projects.len()),
+        _ => return,
+    };
+    *selected = match up {
+        true => selected.saturating_sub(1),
+        false => (*selected + 1).min(count - 1),
+    };
+}
+
+/// `other` is true for a key that is held or modified: a held `s` must not save many files.
+fn document_key(app: &mut App, code: KeyCode, other: bool) -> Vec<Effect> {
+    match code {
+        KeyCode::Up => app.scroll(true, Some(1)),
+        KeyCode::Down => app.scroll(false, Some(1)),
+        KeyCode::PageUp => app.scroll(true, None),
+        KeyCode::PageDown => app.scroll(false, None),
+        _ if other => {}
+        KeyCode::Char('c') => return vec![Effect::Copy],
+        // The sandboxed agents could see the size of a new file.
+        KeyCode::Char('s') if !app.idle() => app.refuse_while_busy(),
+        KeyCode::Char('s') => return vec![Effect::Save],
+        KeyCode::Char('q') | KeyCode::Esc => app.overlay = None,
+        // Starts a command, whose letters must not copy or save.
+        KeyCode::Char('/') => {
+            app.overlay = None;
+            app.input = "/".into();
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn paste_key(app: &mut App, code: KeyCode, modified: bool, send: bool) -> Vec<Effect> {
+    let Some(Overlay::Paste(area)) = &mut app.overlay else {
+        return Vec::new();
+    };
+    if send {
+        let (agent, body) = (area.agent.clone(), area.text.body());
+        return vec![match area.alias.clone() {
+            Some(alias) => Effect::Review { agent, alias, body },
+            None => Effect::Submit { agent, body },
+        }];
+    }
+    match code {
+        KeyCode::PageUp => app.scroll(true, None),
+        KeyCode::PageDown => app.scroll(false, None),
+        KeyCode::Esc => {
+            app.overlay = None;
+            app.log("Discarded; nothing was recorded");
+        }
+        _ => {
+            match code {
+                KeyCode::Backspace => area.text.pop(),
+                KeyCode::Char(c) if !modified => area.text.push(c.encode_utf8(&mut [0; 4])),
+                KeyCode::Enter => area.text.push("\n"),
+                KeyCode::Tab => area.text.push("\t"),
+                _ => return Vec::new(),
+            }
+            area.text.scroll = None;
+        }
+    }
+    Vec::new()
+}
+
+/// Pasted text goes into the paste area, or extends the input line as one line. It never acts as
+/// keys.
 fn paste(app: &mut App, text: &str) {
     if app.question.is_some() || matches!(app.state, RunState::Confirming { .. }) {
         return;
+    }
+    app.notice = None;
+    match &mut app.overlay {
+        Some(Overlay::Paste(area)) => {
+            area.text.push(text);
+            area.text.scroll = None;
+            return;
+        }
+        Some(Overlay::Document(_)) => return app.log("Close the document before you paste"),
+        // On the input line, an answer would become a research question.
+        Some(Overlay::Targets(_)) => return app.log("Pick a draft before you paste"),
+        _ => {}
     }
     let line = text.replace(['\r', '\n', '\t'], " ");
     app.input.push_str(sanitize(&line).trim_end());
@@ -469,6 +676,7 @@ fn enter(app: &mut App) -> Vec<Effect> {
         return pick(app);
     }
     app.picker = None;
+    app.overlay = None;
     match parse(&line) {
         Ok(input) => command(app, input),
         Err(error) => {
@@ -479,6 +687,19 @@ fn enter(app: &mut App) -> Vec<Effect> {
 }
 
 fn pick(app: &mut App) -> Vec<Effect> {
+    if let Some(Overlay::Targets(list)) = &app.overlay {
+        let target = &list.targets[list.selected];
+        if target.done {
+            app.log("That review is in already");
+        } else {
+            app.overlay = Some(Overlay::Paste(PasteArea {
+                agent: list.agent.clone(),
+                alias: Some(target.alias.clone()),
+                text: Text::default(),
+            }));
+        }
+        return Vec::new();
+    }
     let Some(picker) = &app.picker else {
         return Vec::new();
     };
@@ -513,14 +734,19 @@ fn command(app: &mut App, input: Input) -> Vec<Effect> {
         return Vec::new();
     }
     match input {
-        Input::Question(question) | Input::New(question) => return create(app, question, false),
-        Input::Fake(question) => return create(app, question, true),
+        Input::Question(question) | Input::New(question) => {
+            let fake = false;
+            return start(app, Start::Create { question, fake });
+        }
+        Input::Fake(question) => {
+            let fake = true;
+            return start(app, Start::Create { question, fake });
+        }
         Input::Projects => return vec![Effect::ListProjects],
         Input::Open(id) => return vec![Effect::Open(id)],
         Input::Run => {
             if app.has_project() {
-                app.state = RunState::Checking;
-                return vec![Effect::StartRun];
+                return start(app, Start::Run);
             }
         }
         Input::Stop => match app.state {
@@ -530,14 +756,30 @@ fn command(app: &mut App, input: Input) -> Vec<Effect> {
         },
         Input::Status => {
             if app.has_project() {
-                return vec![Effect::Refresh];
+                return vec![Effect::ShowStatus];
             }
         }
-        Input::Prompt
-        | Input::Packet(_)
-        | Input::Submit(..)
-        | Input::Review(_)
-        | Input::Synthesis => app.log("This command is not available yet"),
+        Input::Prompt => {
+            if app.has_project() {
+                return vec![Effect::ShowPrompt];
+            }
+        }
+        Input::Packet(agent) => {
+            if app.has_project() {
+                return vec![Effect::ShowPacket(agent)];
+            }
+        }
+        Input::Synthesis => {
+            if app.has_project() {
+                return vec![Effect::ShowSynthesis];
+            }
+        }
+        Input::Submit(agent, file) => return submit(app, agent, file),
+        Input::Review(agent) => {
+            if app.can_add_work() {
+                return vec![Effect::ListTargets(agent)];
+            }
+        }
         Input::Verify => {
             if app.has_project() {
                 return vec![Effect::Verify];
@@ -566,9 +808,57 @@ fn command(app: &mut App, input: Input) -> Vec<Effect> {
     Vec::new()
 }
 
-fn create(app: &mut App, question: String, fake: bool) -> Vec<Effect> {
+fn submit(app: &mut App, agent: String, file: Option<PathBuf>) -> Vec<Effect> {
+    if !app.can_add_work() {
+        return Vec::new();
+    }
+    let status = app.status.iter().flat_map(|status| &status.agents);
+    let mut status = status.filter(|status| status.agent == agent);
+    if status.any(|status| status.draft == Slot::Done) {
+        app.log(format!("The draft of {agent} is in already"));
+        return Vec::new();
+    }
+    if let Some(path) = file {
+        return vec![Effect::SubmitFile { agent, path }];
+    }
+    app.overlay = Some(Overlay::Paste(PasteArea {
+        agent,
+        alias: None,
+        text: Text::default(),
+    }));
+    Vec::new()
+}
+
+/// Starts a run, unless files saved in this session have to go first.
+fn start(app: &mut App, start: Start) -> Vec<Effect> {
+    if app.saved {
+        app.pending = Some(start);
+        return vec![Effect::FindSaved];
+    }
+    begin(app, start)
+}
+
+fn begin(app: &mut App, start: Start) -> Vec<Effect> {
     app.state = RunState::Checking;
-    vec![Effect::Create { question, fake }, Effect::StartRun]
+    match start {
+        Start::Run => vec![Effect::StartRun],
+        Start::Create { question, fake } => {
+            vec![Effect::Create { question, fake }, Effect::StartRun]
+        }
+    }
+}
+
+fn saved_files(app: &mut App, files: &[PathBuf]) -> Vec<Effect> {
+    if files.is_empty() {
+        app.saved = false;
+        let start = app.pending.take();
+        return start.map_or_else(Vec::new, |start| begin(app, start));
+    }
+    for file in files {
+        app.log(format!("Still there: {}", file.display()));
+    }
+    app.question = Some(Question::DeleteSaved(files.len()));
+    Vec::new()
 }
 
 fn stop(app: &mut App, quit: bool) -> Vec<Effect> {
@@ -653,7 +943,7 @@ fn signal(app: &mut App) -> Vec<Effect> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coordinator::AgentStatus;
+    use crate::coordinator::{AgentStatus, ReviewTarget};
     use crate::protocol::AGENTS;
 
     fn press(app: &mut App, code: KeyCode) -> Vec<Effect> {
@@ -901,24 +1191,251 @@ mod tests {
     #[test]
     fn viewing_is_allowed_while_busy() {
         let mut app = running();
-        assert_eq!(enter(&mut app, "/status"), [Effect::Refresh]);
+        assert_eq!(enter(&mut app, "/status"), [Effect::ShowStatus]);
         assert_eq!(enter(&mut app, "/projects"), [Effect::ListProjects]);
         assert_eq!(enter(&mut app, "/help"), []);
         assert!(logged(&app, "/synthesis"));
     }
 
+    fn control(app: &mut App, c: char) -> Vec<Effect> {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        update(app, Msg::Key(key))
+    }
+
+    const ALIAS: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+
+    fn show(app: &mut App, body: &str) {
+        let (title, body) = ("Research prompt".into(), body.into());
+        assert_eq!(update(app, Msg::Document { title, body }), []);
+        assert!(matches!(app.overlay, Some(Overlay::Document(_))));
+    }
+
+    fn targets(app: &mut App, done: [bool; 2]) {
+        let target = |done| ReviewTarget {
+            alias: ALIAS.into(),
+            done,
+        };
+        let (agent, targets) = ("codex".into(), done.map(target).into());
+        assert_eq!(update(app, Msg::Targets { agent, targets }), []);
+    }
+
+    fn pasted(app: &App) -> String {
+        match &app.overlay {
+            Some(Overlay::Paste(area)) => area.text.body(),
+            other => panic!("no paste area: {other:?}"),
+        }
+    }
+
     #[test]
-    fn document_commands_are_not_available_yet() {
-        for line in [
-            "/prompt",
-            "/packet codex",
-            "/submit codex",
-            "/review codex",
-            "/synthesis",
+    fn documents_can_be_viewed_while_busy_but_need_a_project() {
+        for (line, effect) in [
+            ("/prompt", Effect::ShowPrompt),
+            ("/packet codex", Effect::ShowPacket("codex".into())),
+            ("/synthesis", Effect::ShowSynthesis),
         ] {
-            let mut app = open();
+            let mut app = App::default();
             assert_eq!(enter(&mut app, line), [], "{line}");
-            assert!(logged(&app, "not available yet"), "{line}");
+            assert!(logged(&app, "No project is open"), "{line}");
+            assert_eq!(enter(&mut open(), line), [effect], "{line}");
+            assert_eq!(enter(&mut running(), line).len(), 1, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_document_is_copied_saved_and_closed() {
+        let mut app = open();
+        show(&mut app, "text");
+        assert_eq!(press(&mut app, KeyCode::Char('c')), [Effect::Copy]);
+        assert_eq!(press(&mut app, KeyCode::Char('s')), [Effect::Save]);
+        for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Tab] {
+            assert_eq!(press(&mut app, code), []);
+        }
+        assert_eq!(update(&mut app, Msg::Paste("/quit\n".into())), []);
+        assert_eq!(app.input, "");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+
+        // Otherwise the letters of a command would copy and save.
+        show(&mut app, "text");
+        assert_eq!(enter(&mut app, "/submit codex"), []);
+        assert_eq!(pasted(&app), "");
+    }
+
+    #[test]
+    fn a_command_typed_over_a_question_closes_the_document() {
+        let mut app = running();
+        show(&mut app, "text");
+        ctrl_c(&mut app);
+        assert_eq!(enter(&mut app, "/status"), [Effect::ShowStatus]);
+    }
+
+    #[test]
+    fn save_is_refused_while_running() {
+        let mut checking = open();
+        enter(&mut checking, "/run");
+        let mut stopping = confirming();
+        press(&mut stopping, KeyCode::Esc);
+        for mut app in [checking, running(), stopping] {
+            show(&mut app, "text");
+            assert_eq!(press(&mut app, KeyCode::Char('s')), []);
+            assert!(logged(&app, "Not now"));
+            assert_eq!(press(&mut app, KeyCode::Char('c')), [Effect::Copy]);
+        }
+    }
+
+    #[test]
+    fn a_document_starts_at_its_top_and_scrolls() {
+        let mut app = open();
+        resize(&mut app, 40, 20);
+        let scroll = |app: &App| match &app.overlay {
+            Some(Overlay::Document(document)) => document.text.scroll,
+            other => panic!("{other:?}"),
+        };
+        show(&mut app, "short");
+        assert_eq!(scroll(&app), None);
+        show(&mut app, &"line\n".repeat(100));
+        let (top, _) = scroll(&app).unwrap();
+        press(&mut app, KeyCode::Down);
+        assert_eq!(scroll(&app), Some((top + 1, 0)));
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(scroll(&app), Some((2 * top + 2, 0)));
+        for _ in 0..3 {
+            press(&mut app, KeyCode::PageUp);
+        }
+        assert_eq!(scroll(&app), Some((top, 0)));
+        assert_eq!(app.scroll, None, "the log stays where it is");
+    }
+
+    #[test]
+    fn a_pasted_draft_is_text_until_it_is_sent() {
+        let mut app = open();
+        assert_eq!(enter(&mut app, "/submit codex"), []);
+        let text = "one\r\n/quit\n/run\n";
+        assert_eq!(update(&mut app, Msg::Paste(text.into())), []);
+        assert_eq!(enter(&mut app, "/quit"), []);
+        let body = "one\n/quit\n/run\n/quit\n".to_owned();
+        assert_eq!(pasted(&app), body);
+        let agent = "codex".into();
+        assert_eq!(control(&mut app, 'd'), [Effect::Submit { agent, body }]);
+
+        // A refused text can be corrected.
+        update(&mut app, Msg::Log("Artifact is larger".into()));
+        assert!(pasted(&app).starts_with("one"));
+        let recorded = |app: &mut App| {
+            let (agent, phase) = ("codex".into(), Phase::Draft);
+            update(app, Msg::Recorded { agent, phase })
+        };
+        recorded(&mut app);
+        assert!(app.overlay.is_none());
+        assert!(logged(&app, "Recorded: codex draft"));
+
+        enter(&mut app, "/submit claude");
+        update(&mut app, Msg::Paste("text".into()));
+        assert_eq!(press(&mut app, KeyCode::Esc), []);
+        assert!(app.overlay.is_none() && logged(&app, "Discarded"));
+    }
+
+    #[test]
+    fn a_file_is_submitted_without_a_paste_area() {
+        let mut app = open();
+        let (agent, path) = ("codex".into(), "my answer.md".into());
+        assert_eq!(
+            enter(&mut app, "/submit codex my answer.md"),
+            [Effect::SubmitFile { agent, path }]
+        );
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn work_that_cannot_be_recorded_is_refused_early() {
+        let mut app = App::default();
+        update(&mut app, Msg::Refreshed(status(Slot::Done)));
+        for line in ["/submit codex", "/submit codex x.md"] {
+            assert_eq!(enter(&mut app, line), []);
+            assert!(app.overlay.is_none());
+        }
+        assert!(logged(&app, "is in already"));
+        app.status.as_mut().unwrap().cancelled = true;
+        assert_eq!(enter(&mut app, "/review codex"), []);
+        assert_eq!(enter(&mut app, "/submit codex"), []);
+        assert!(logged(&app, "is cancelled"));
+    }
+
+    #[test]
+    fn a_review_asks_which_draft() {
+        let mut app = open();
+        let list = Effect::ListTargets("codex".into());
+        assert_eq!(enter(&mut app, "/review codex"), [list]);
+        targets(&mut app, [true, false]);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(press(&mut app, KeyCode::Enter), []);
+        assert!(logged(&app, "is in already"));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(press(&mut app, KeyCode::Enter), []);
+        update(&mut app, Msg::Paste("good".into()));
+        assert_eq!(
+            control(&mut app, 'd'),
+            [Effect::Review {
+                agent: "codex".into(),
+                alias: ALIAS.into(),
+                body: "good".into()
+            }]
+        );
+        assert!(!logged(&app, &ALIAS[..8]));
+
+        let mut app = open();
+        targets(&mut app, [false, false]);
+        update(&mut app, Msg::Paste("an answer".into()));
+        assert_eq!(app.input, "");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+        targets(&mut app, [false, false]);
+        assert_eq!(enter(&mut app, "/status"), [Effect::ShowStatus]);
+        assert!(app.overlay.is_none());
+        targets(&mut app, [true, true]);
+        assert!(app.overlay.is_none() && logged(&app, "Both reviews"));
+    }
+
+    #[test]
+    fn run_asks_to_delete_saved_files() {
+        let create = || Effect::Create {
+            question: "Why?".into(),
+            fake: false,
+        };
+        let saved = || {
+            let mut app = open();
+            update(&mut app, Msg::Saved("runs/prompt-1.md".into()));
+            assert!(logged(&app, "delete it before the next run"));
+            app
+        };
+        let found = || Msg::SavedFiles(vec!["runs/prompt-1.md".into()]);
+        for (line, start) in [
+            ("/run", vec![Effect::StartRun]),
+            ("Why?", vec![create(), Effect::StartRun]),
+        ] {
+            // The owner has moved them.
+            let mut app = saved();
+            assert_eq!(enter(&mut app, line), [Effect::FindSaved]);
+            assert_eq!(update(&mut app, Msg::SavedFiles(Vec::new())), start);
+            assert_eq!(app.state, RunState::Checking);
+
+            let mut app = saved();
+            enter(&mut app, line);
+            assert_eq!(update(&mut app, found()), []);
+            assert_eq!(app.question, Some(Question::DeleteSaved(1)));
+            let mut all = vec![Effect::DeleteSaved];
+            all.extend(start);
+            assert_eq!(press(&mut app, KeyCode::Char('y')), all);
+            assert_eq!(app.state, RunState::Checking);
+
+            let mut app = saved();
+            enter(&mut app, line);
+            update(&mut app, found());
+            assert_eq!(press(&mut app, KeyCode::Char('n')), []);
+            assert_eq!((app.question, app.state), (None, RunState::Idle));
+            assert!(logged(&app, "was not started"));
+            assert_eq!(enter(&mut app, "/run"), [Effect::FindSaved]);
         }
     }
 
@@ -1031,7 +1548,7 @@ mod tests {
 
         let mut app = running();
         enter(&mut app, "/stop");
-        assert_eq!(enter(&mut app, "/status"), [Effect::Refresh]);
+        assert_eq!(enter(&mut app, "/status"), [Effect::ShowStatus]);
 
         for answer in ['y', 'Y', 'n', 'N'] {
             let mut app = confirming();

@@ -1,4 +1,4 @@
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use clap::{error::ErrorKind, Args, CommandFactory, Parser, Subcommand};
 use open_colloquium::{
     adapters::{
@@ -6,19 +6,17 @@ use open_colloquium::{
         process::{install_interrupt_handler, interrupted},
         CancelToken,
     },
-    artifacts::MAX_ARTIFACT_BYTES,
     coordinator::{check_location, phase_name, Coordinator, RunEvent, RunOptions, RunReport},
     protocol::MAX_ATTEMPTS,
     session::{
-        diagnose_all, diagnosis_text, one_line, providers, sandbox_text, timeout_and_attempts,
-        Settings, DEFAULT_DB,
+        diagnose_all, diagnosis_text, one_line, providers, read_input, sandbox_text,
+        timeout_and_attempts, Settings, DEFAULT_DB,
     },
     tui,
 };
 use std::{
     env,
-    fs::File,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::exit,
 };
@@ -111,20 +109,6 @@ struct Limits {
     /// Use CLI versions that this program was not verified with.
     #[arg(long)]
     allow_unverified_version: bool,
-}
-
-fn read_input(path: &Path) -> Result<String> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .with_context(|| format!("Cannot open {}", path.display()))?
-        .take(MAX_ARTIFACT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_ARTIFACT_BYTES,
-        "{} is larger than {MAX_ARTIFACT_BYTES} bytes",
-        path.display()
-    );
-    String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
 fn run(c: &Coordinator, db: &Path, project: &str, flags: &RunFlags) -> Result<()> {
@@ -293,11 +277,7 @@ fn main() -> Result<()> {
     let c = Coordinator::open(&cli.db)?;
     match command {
         Command::Init { question, fake } => println!("{}", c.init(&question, fake)?),
-        Command::Prompt { project } => println!(
-            "{}\n\nQuestion: {}",
-            include_str!("../prompts/research.md"),
-            c.question(&project)?
-        ),
+        Command::Prompt { project } => print!("{}", c.research_prompt(&project)?),
         Command::Submit {
             project,
             agent,
